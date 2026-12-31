@@ -1,0 +1,688 @@
+/// Unit tests for the Wayland XML protocol parser (`spec_xml.blood`), validator &
+/// signature table (`spec.blood`), and canonical XML emitter (`writer.blood`):
+/// real `wayland.xml` core interfaces, `xdg-shell` extension cross-validation,
+/// XML entities/CDATA/comments/BOM/DOCTYPE, round-trip XML fidelity, signature
+/// generation + end-to-end wire decoding guided by XML-generated `SignatureTable`,
+/// and full parser/validator error coverage.
+namespace wayland_wire
+
+priv fn sample_wayland_core_xml() -> str {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+<protocol name="wayland">
+  <copyright>
+    Copyright (c) 2008-2013 Wayland Authors (MIT License).
+  </copyright>
+
+  <!-- Core display, registry, callback, compositor, shm, surface, seat, pointer -->
+  <interface name="wl_display" version="1">
+    <description summary="core global object">
+      The core global object used for internal Wayland features.
+    </description>
+    <request name="sync">
+      <description summary="asynchronous roundtrip">
+        Emit a done event on the returned wl_callback object.
+      </description>
+      <arg name="callback" type="new_id" interface="wl_callback" summary="callback object"/>
+    </request>
+    <request name="get_registry">
+      <arg name="registry" type="new_id" interface="wl_registry" summary="global registry object"/>
+    </request>
+    <event name="error">
+      <arg name="object_id" type="object" summary="object where the error occurred"/>
+      <arg name="code" type="uint" enum="error" summary="error code"/>
+      <arg name="message" type="string" summary="error description"/>
+    </event>
+    <event name="delete_id">
+      <arg name="id" type="uint" summary="deleted object ID"/>
+    </event>
+    <enum name="error">
+      <entry name="invalid_object" value="0" summary="server could not find object"/>
+      <entry name="invalid_method" value="1" summary="method does not exist"/>
+      <entry name="no_memory" value="2" summary="server is out of memory"/>
+      <entry name="implementation" value="3" summary="implementation error"/>
+    </enum>
+  </interface>
+
+  <interface name="wl_registry" version="1">
+    <request name="bind">
+      <arg name="name" type="uint" summary="unique numeric name"/>
+      <arg name="id" type="new_id" summary="bound object"/>
+    </request>
+    <event name="global">
+      <arg name="name" type="uint"/>
+      <arg name="interface" type="string"/>
+      <arg name="version" type="uint"/>
+    </event>
+    <event name="global_remove">
+      <arg name="name" type="uint"/>
+    </event>
+  </interface>
+
+  <interface name="wl_callback" version="1">
+    <event name="done" type="destructor">
+      <arg name="callback_data" type="uint"/>
+    </event>
+  </interface>
+
+  <interface name="wl_compositor" version="6">
+    <request name="create_surface">
+      <arg name="id" type="new_id" interface="wl_surface"/>
+    </request>
+    <request name="create_region">
+      <arg name="id" type="new_id" interface="wl_region"/>
+    </request>
+  </interface>
+
+  <interface name="wl_region" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="add">
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+  </interface>
+
+  <interface name="wl_shm_pool" version="2">
+    <request name="create_buffer">
+      <arg name="id" type="new_id" interface="wl_buffer"/>
+      <arg name="offset" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="stride" type="int"/>
+      <arg name="format" type="uint" enum="wl_shm.format"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+    <request name="resize">
+      <arg name="size" type="int"/>
+    </request>
+  </interface>
+
+  <interface name="wl_shm" version="2">
+    <enum name="format">
+      <entry name="argb8888" value="0"/>
+      <entry name="xrgb8888" value="1"/>
+      <entry name="rgb565" value="0x36314752"/>
+      <entry name="abgr8888" value="0x34324241"/>
+    </enum>
+    <request name="create_pool">
+      <arg name="id" type="new_id" interface="wl_shm_pool"/>
+      <arg name="fd" type="fd"/>
+      <arg name="size" type="int"/>
+    </request>
+    <request name="release" type="destructor" since="2"/>
+    <event name="format">
+      <arg name="format" type="uint" enum="format"/>
+    </event>
+  </interface>
+
+  <interface name="wl_buffer" version="1">
+    <request name="destroy" type="destructor"/>
+    <event name="release"/>
+  </interface>
+
+  <interface name="wl_surface" version="6">
+    <request name="destroy" type="destructor"/>
+    <request name="attach">
+      <arg name="buffer" type="object" interface="wl_buffer" allow-null="true"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </request>
+    <request name="damage">
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+    <request name="frame">
+      <arg name="callback" type="new_id" interface="wl_callback"/>
+    </request>
+    <request name="set_opaque_region">
+      <arg name="region" type="object" interface="wl_region" allow-null="true"/>
+    </request>
+    <request name="commit"/>
+    <request name="damage_buffer" since="4">
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+    <request name="offset" since="5">
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </request>
+  </interface>
+
+  <interface name="wl_seat" version="9">
+    <enum name="capability" bitfield="true">
+      <entry name="pointer" value="1" summary="has pointer"/>
+      <entry name="keyboard" value="2" summary="has keyboard"/>
+      <entry name="touch" value="4" summary="has touch"/>
+    </enum>
+    <request name="get_pointer">
+      <arg name="id" type="new_id" interface="wl_pointer"/>
+    </request>
+    <request name="release" type="destructor" since="5"/>
+    <event name="capabilities">
+      <arg name="capabilities" type="uint" enum="capability"/>
+    </event>
+    <event name="name" since="2">
+      <arg name="name" type="string"/>
+    </event>
+  </interface>
+
+  <interface name="wl_pointer" version="9">
+    <request name="set_cursor">
+      <arg name="serial" type="uint"/>
+      <arg name="surface" type="object" interface="wl_surface" allow-null="true"/>
+      <arg name="hotspot_x" type="int"/>
+      <arg name="hotspot_y" type="int"/>
+    </request>
+    <request name="release" type="destructor" since="3"/>
+    <event name="enter">
+      <arg name="serial" type="uint"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="surface_x" type="fixed"/>
+      <arg name="surface_y" type="fixed"/>
+    </event>
+    <event name="motion">
+      <arg name="time" type="uint"/>
+      <arg name="surface_x" type="fixed"/>
+      <arg name="surface_y" type="fixed"/>
+    </event>
+    <event name="axis_discrete" since="5" deprecated-since="8">
+      <arg name="axis" type="uint"/>
+      <arg name="discrete" type="int"/>
+    </event>
+  </interface>
+</protocol>
+"""
+}
+
+priv fn sample_xdg_shell_xml() -> str {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+<protocol name="xdg_shell">
+  <interface name="xdg_wm_base" version="6">
+    <request name="destroy" type="destructor"/>
+    <request name="get_xdg_surface">
+      <arg name="id" type="new_id" interface="xdg_surface"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+    <request name="pong">
+      <arg name="serial" type="uint"/>
+    </request>
+    <event name="ping">
+      <arg name="serial" type="uint"/>
+    </event>
+  </interface>
+
+  <interface name="xdg_surface" version="6">
+    <request name="destroy" type="destructor"/>
+    <request name="get_toplevel">
+      <arg name="id" type="new_id" interface="xdg_toplevel"/>
+    </request>
+    <request name="ack_configure">
+      <arg name="serial" type="uint"/>
+    </request>
+    <event name="configure">
+      <arg name="serial" type="uint"/>
+    </event>
+  </interface>
+
+  <interface name="xdg_toplevel" version="6">
+    <enum name="state">
+      <entry name="maximized" value="1"/>
+      <entry name="fullscreen" value="2"/>
+      <entry name="resizing" value="3"/>
+      <entry name="activated" value="4"/>
+      <entry name="tiled_left" value="5" since="2"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <request name="set_parent">
+      <arg name="parent" type="object" interface="xdg_toplevel" allow-null="true"/>
+    </request>
+    <request name="set_title">
+      <arg name="title" type="string"/>
+    </request>
+    <request name="set_app_id">
+      <arg name="app_id" type="string"/>
+    </request>
+    <event name="configure">
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="states" type="array"/>
+    </event>
+    <event name="close"/>
+  </interface>
+</protocol>
+"""
+}
+
+// ---------------------------------------------------------------------------
+// 1. Parse, Strictly Validate & Inspect Core `wayland.xml`
+// ---------------------------------------------------------------------------
+
+test "spec_parse_and_validate_wayland_core" {
+    let proto: Protocol = parse_protocol_str(sample_wayland_core_xml())?
+    assert proto.name == "wayland"
+    assert proto.copyright is .Some(_)
+    assert proto.interfaces.len() == 11u64
+
+    // Strict self-contained validation must pass
+    validate_protocol(proto, ValidationOptions.strict())?
+
+    // Check wl_display
+    let .Some(disp) = proto.find_interface("wl_display") else { assert false }
+    assert disp.version == 1u32
+    assert disp.requests.len() == 2u64
+    assert disp.events.len() == 2u64
+    assert disp.enums.len() == 1u64
+    assert disp.find_request_opcode("sync") == .Some(0u16)
+    assert disp.find_request_opcode("get_registry") == .Some(1u16)
+    assert disp.find_event_opcode("error") == .Some(0u16)
+    assert disp.find_event_opcode("delete_id") == .Some(1u16)
+
+    // Check hex enum values in wl_shm.format
+    let .Some(shm) = proto.find_interface("wl_shm") else { assert false }
+    let .Some(fmt_enum) = shm.find_enum("format") else { assert false }
+    assert fmt_enum.entries.len() == 4u64
+    assert fmt_enum.entries[2u64].value == 0x3631_4752u32
+    assert fmt_enum.entries[2u64].value_is_hex
+    assert fmt_enum.entries[3u64].value == 0x3432_4241u32
+
+    // Check bitfield enum on wl_seat
+    let .Some(seat) = proto.find_interface("wl_seat") else { assert false }
+    let .Some(cap_enum) = seat.find_enum("capability") else { assert false }
+    assert cap_enum.bitfield
+
+    // Check deprecated-since on wl_pointer.axis_discrete
+    let .Some(ptr) = proto.find_interface("wl_pointer") else { assert false }
+    assert ptr.events[2u64].name == "axis_discrete"
+    assert ptr.events[2u64].since == 5u32
+    assert ptr.events[2u64].deprecated_since == .Some(8u32)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Cross-Protocol Validation (`wayland.xml` + `xdg-shell.xml`)
+// ---------------------------------------------------------------------------
+
+test "spec_cross_protocol_validation_wayland_plus_xdg_shell" {
+    let core: Protocol = parse_protocol_str(sample_wayland_core_xml())?
+    let xdg: Protocol = parse_protocol_str(sample_xdg_shell_xml())?
+
+    // xdg-shell alone fails strict validation (references wl_surface)
+    assert match try validate_protocol(xdg, ValidationOptions.strict()) {
+        .Err(.UnknownInterfaceRef { .. }) => true,
+        _ => false,
+    }
+
+    // xdg-shell alone passes extension validation
+    validate_protocol(xdg, ValidationOptions.extension())?
+
+    // Combined [core, xdg] passes strict cross-protocol validation!
+    let all: Vec<Protocol> = [move core, move xdg]
+    validate_protocols(all.view_of(), ValidationOptions.strict())?
+}
+
+// ---------------------------------------------------------------------------
+// 3. Canonical XML Round-Trip (`parse -> write_protocol_xml -> parse`)
+// ---------------------------------------------------------------------------
+
+test "spec_canonical_xml_roundtrip_equality" {
+    let p1: Protocol = parse_protocol_str(sample_wayland_core_xml())?
+    let emitted: str = write_protocol_xml(p1)
+    let p2: Protocol = parse_protocol_str(emitted)?
+    assert p1 == p2
+
+    let x1: Protocol = parse_protocol_str(sample_xdg_shell_xml())?
+    let xemitted: str = write_protocol_xml(x1)
+    let x2: Protocol = parse_protocol_str(xemitted)?
+    assert x1 == x2
+}
+
+// ---------------------------------------------------------------------------
+// 4. Signature Generation + End-to-End XML-Driven Wire Stream Decoding
+// ---------------------------------------------------------------------------
+
+test "spec_signature_table_and_end_to_end_wire_decoding" {
+    let core: Protocol = parse_protocol_str(sample_wayland_core_xml())?
+    let xdg: Protocol = parse_protocol_str(sample_xdg_shell_xml())?
+    let protos: Vec<Protocol> = [move core, move xdg]
+    let table: SignatureTable = SignatureTable.from_protocols(protos.view_of())
+
+    assert table.interface_count() == 14u64
+    assert table.entry_count() > 30u64
+
+    // Verify canonical libwayland signatures
+    let .Some(e_sync) = table.lookup_request("wl_display", 0u16) else { assert false }
+    assert e_sync.signature == "n"
+
+    let .Some(e_bind) = table.lookup_request("wl_registry", 0u16) else { assert false }
+    assert e_bind.signature == "usun"
+
+    let .Some(e_attach) = table.lookup_request("wl_surface", 1u16) else { assert false }
+    assert e_attach.signature == "?oii"
+
+    let .Some(e_dmgbuf) = table.lookup_request("wl_surface", 6u16) else { assert false }
+    assert e_dmgbuf.signature == "4iiii"
+
+    let .Some(e_pool) = table.lookup_request("wl_shm", 0u16) else { assert false }
+    assert e_pool.signature == "nhi"
+    assert e_pool.fd_count == 1u32
+
+    let .Some(e_axis) = table.lookup_event("wl_pointer", 2u16) else { assert false }
+    assert e_axis.signature == "5ui"
+
+    let .Some(e_cfg) = table.lookup_event("xdg_toplevel", 0u16) else { assert false }
+    assert e_cfg.signature == "iia"
+
+    let formatted: str = format_signature_table(table)
+    assert formatted.contains("wl_registry req#0 bind (usun)")
+    assert formatted.contains("xdg_toplevel evt#0 configure (iia)")
+
+    // Encode real Wayland wire messages and decode them via table.arg_reader_for(...)
+    let w: WireWriter = WireWriter.new()
+    // 1) wl_registry@2.bind(name=4, interface="xdg_wm_base", version=6, id=10)
+    w.begin_message(2u32, 0u16)?
+    w.write_uint(4u32)?
+    w.write_untyped_new_id("xdg_wm_base", 6u32, 10u32)?
+    let _ = w.finish_message()?
+
+    // 2) wl_pointer@12.enter(serial=77, surface=8, surface_x=12.5, surface_y=-4.25)
+    w.begin_message(12u32, 0u16)?
+    w.write_uint(77u32)?
+    w.write_object(8u32)?
+    w.write_fixed_f64(12.5)?
+    w.write_fixed_f64(-4.25)?
+    let _ = w.finish_message()?
+
+    // 3) xdg_toplevel@15.configure(width=1920, height=1080, states=[4, 0, 0, 0])
+    w.begin_message(15u32, 0u16)?
+    w.write_int(1920i32)?
+    w.write_int(1080i32)?
+    w.write_array([4u8, 0u8, 0u8, 0u8])?
+    let _ = w.finish_message()?
+
+    let stream: Vec<u8> = w.finish()?
+    let mit: WireMessageIter = WireMessageIter.new(stream.view_of())
+
+    let .Some(m0) = mit.next()? else { assert false }
+    let r0: ArgReader = table.arg_reader_for("wl_registry", false, m0)?
+    assert match r0.next()? { .Some(.Uint(4u32)) => true, _ => false }
+    assert match r0.next()? { .Some(.Str(.Some(s))) => bytes_eq(s, "xdg_wm_base"), _ => false }
+    assert match r0.next()? { .Some(.Uint(6u32)) => true, _ => false }
+    assert match r0.next()? { .Some(.NewId(10u32)) => true, _ => false }
+    r0.finish()?
+
+    let .Some(m1) = mit.next()? else { assert false }
+    let r1: ArgReader = table.arg_reader_for("wl_pointer", true, m1)?
+    assert match r1.next()? { .Some(.Uint(77u32)) => true, _ => false }
+    assert match r1.next()? { .Some(.Object(8u32)) => true, _ => false }
+    assert match r1.next()? { .Some(.Fixed(fx)) => fixed_to_f64(fx) == 12.5, _ => false }
+    assert match r1.next()? { .Some(.Fixed(fy)) => fixed_to_f64(fy) == -4.25, _ => false }
+    r1.finish()?
+
+    let .Some(m2) = mit.next()? else { assert false }
+    let r2: ArgReader = table.arg_reader_for("xdg_toplevel", true, m2)?
+    assert match r2.next()? { .Some(.Int(1920i32)) => true, _ => false }
+    assert match r2.next()? { .Some(.Int(1080i32)) => true, _ => false }
+    assert match r2.next()? { .Some(.Array(a)) => bytes_eq(a, [4u8, 0u8, 0u8, 0u8]), _ => false }
+    r2.finish()?
+
+    // Unknown opcode returns UnknownOpcode
+    assert match try table.arg_reader_for("wl_display", false, m2) {
+        .Ok(_) => true, // opcode 0 exists on wl_display
+        _ => false,
+    }
+    let bad_hdr: WireMessageView = WireMessageView {
+        header: WireHeader { object_id: 1u32, size: 8u16, opcode: 99u16 },
+        payload: [],
+        offset: 0u64,
+        endian: .Little,
+    }
+    assert match try table.arg_reader_for("wl_display", false, bad_hdr) {
+        .Err(.UnknownOpcode { opcode: 99u16 }) => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. XML Entities, CDATA, BOM, DOCTYPE, Headerless & Nested Descriptions
+// ---------------------------------------------------------------------------
+
+test "spec_xml_entities_cdata_bom_doctype_nested_descriptions" {
+    let body: str = """
+    <!DOCTYPE protocol SYSTEM "wayland.dtd">
+<!-- headerless protocol with entities, CDATA, and nested descriptions -->
+<protocol name="ext_entities">
+  <description summary="A &amp; B &lt;C&gt; &quot;quoted&quot; &#65; &#x42;">
+    Line 1 &amp; <![CDATA[<raw & literal>]]> end.
+  </description>
+  <interface name="ext_foo" version="2">
+    <request name="do_it" since="2">
+      <arg name="val" type="int" enum="mode">
+        <description summary="arg desc summary">Detailed arg text.</description>
+      </arg>
+    </request>
+    <enum name="mode" since="1">
+      <entry name="alpha" value="0x10" summary="hex entry">
+        <description summary="entry desc">Entry body text.</description>
+      </entry>
+    </enum>
+  </interface>
+</protocol>
+"""
+    // Prepend UTF-8 BOM
+    let with_bom: std.bytes.Bytes = std.bytes.Bytes.new()
+    with_bom.push_byte(0xEFu8)
+    with_bom.push_byte(0xBBu8)
+    with_bom.push_byte(0xBFu8)
+    with_bom.push_str(body)
+
+    let p: Protocol = parse_protocol_xml(with_bom.view_of())?
+    validate_protocol(p, ValidationOptions.strict())?
+    assert p.name == "ext_entities"
+    let .Some(pdesc) = p.description else { assert false }
+    assert pdesc.summary == .Some("A & B <C> \"quoted\" A B")
+    assert pdesc.body == .Some("Line 1 & <raw & literal> end.")
+
+    let arg0: view ArgSpec = p.interfaces[0u64].requests[0u64].args[0u64]
+    assert arg0.description is .Some(_)
+    let ent0: view EnumEntry = p.interfaces[0u64].enums[0u64].entries[0u64]
+    assert ent0.value == 16u32
+    assert ent0.description is .Some(_)
+
+    // Roundtrip preserves entities safely escaped
+    let out: str = write_protocol_xml(p)
+    let p2: Protocol = parse_protocol_str(out)?
+    assert p == p2
+}
+
+// ---------------------------------------------------------------------------
+// 6. Validator Consistency Error Coverage
+// ---------------------------------------------------------------------------
+
+test "spec_validator_rejects_inconsistent_protocols" {
+    // 1. allow-null on non-nullable type (int)
+    let p_null: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"1\"><request name=\"r\"><arg name=\"x\" type=\"int\" allow-null=\"true\"/></request></interface></protocol>"
+    )?
+    assert match try validate_protocol(p_null, ValidationOptions.strict()) {
+        .Err(.InvalidAllowNull { .. }) => true,
+        _ => false,
+    }
+
+    // 2. interface on non-object/new_id arg (uint)
+    let p_iface: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"1\"><request name=\"r\"><arg name=\"x\" type=\"uint\" interface=\"a\"/></request></interface></protocol>"
+    )?
+    assert match try validate_protocol(p_iface, ValidationOptions.strict()) {
+        .Err(.InvalidInterfaceOnArg { .. }) => true,
+        _ => false,
+    }
+
+    // 3. enum on string arg
+    let p_enum_ty: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"1\"><enum name=\"e\"><entry name=\"v\" value=\"0\"/></enum><request name=\"r\"><arg name=\"x\" type=\"string\" enum=\"e\"/></request></interface></protocol>"
+    )?
+    assert match try validate_protocol(p_enum_ty, ValidationOptions.strict()) {
+        .Err(.InvalidEnumOnArg { .. }) => true,
+        _ => false,
+    }
+
+    // 4. unknown enum reference
+    let p_enum_missing: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"1\"><request name=\"r\"><arg name=\"x\" type=\"uint\" enum=\"nope\"/></request></interface></protocol>"
+    )?
+    assert match try validate_protocol(p_enum_missing, ValidationOptions.strict()) {
+        .Err(.UnknownEnumRef { .. }) => true,
+        _ => false,
+    }
+
+    // 5. non-monotonic since (since=3 followed by since=2)
+    let p_since: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"4\"><request name=\"r1\" since=\"3\"/><request name=\"r2\" since=\"2\"/></interface></protocol>"
+    )?
+    assert match try validate_protocol(p_since, ValidationOptions.strict()) {
+        .Err(.NonMonotonicSince { prev: 3u32, found: 2u32, .. }) => true,
+        _ => false,
+    }
+
+    // 6. since > interface version
+    let p_since_hi: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"2\"><event name=\"ev\" since=\"3\"/></interface></protocol>"
+    )?
+    assert match try validate_protocol(p_since_hi, ValidationOptions.strict()) {
+        .Err(.SinceExceedsInterfaceVersion { since: 3u32, version: 2u32, .. }) => true,
+        _ => false,
+    }
+
+    // 7. version == 0
+    let p_zero_ver: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"0\"/></protocol>"
+    )?
+    assert match try validate_protocol(p_zero_ver, ValidationOptions.strict()) {
+        .Err(.ZeroVersion { iface_index: 0u32 }) => true,
+        _ => false,
+    }
+
+    // 8. destructor on event rejected when allow_destructor_events is false
+    let p_destr_ev: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"1\"><event name=\"ev\" type=\"destructor\"/></interface></protocol>"
+    )?
+    let legacy_opts: ValidationOptions = ValidationOptions {
+        allow_external_interfaces: false,
+        enforce_monotonic_since: true,
+        enforce_single_new_id: true,
+        allow_destructor_events: false,
+    }
+    assert match try validate_protocol(p_destr_ev, legacy_opts) {
+        .Err(.InvalidDestructorEvent { .. }) => true,
+        _ => false,
+    }
+
+    // 9. multiple new_id in one message
+    let p_multi_nid: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"1\"><request name=\"r\"><arg name=\"n1\" type=\"new_id\" interface=\"a\"/><arg name=\"n2\" type=\"new_id\" interface=\"a\"/></request></interface></protocol>"
+    )?
+    assert match try validate_protocol(p_multi_nid, ValidationOptions.strict()) {
+        .Err(.MultipleNewIds { .. }) => true,
+        _ => false,
+    }
+
+    // 10. duplicate interface / message / enum / entry / arg
+    let p_dup_iface: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"1\"/><interface name=\"a\" version=\"1\"/></protocol>"
+    )?
+    assert match try validate_protocol(p_dup_iface, ValidationOptions.strict()) {
+        .Err(.DuplicateInterface { index: 1u32 }) => true,
+        _ => false,
+    }
+    let p_dup_msg: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"1\"><request name=\"r\"/><request name=\"r\"/></interface></protocol>"
+    )?
+    assert match try validate_protocol(p_dup_msg, ValidationOptions.strict()) {
+        .Err(.DuplicateMessage { .. }) => true,
+        _ => false,
+    }
+    let p_dup_arg: Protocol = parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"1\"><request name=\"r\"><arg name=\"x\" type=\"int\"/><arg name=\"x\" type=\"uint\"/></request></interface></protocol>"
+    )?
+    assert match try validate_protocol(p_dup_arg, ValidationOptions.strict()) {
+        .Err(.DuplicateArg { .. }) => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. XML Parser Malformed Input Rejection
+// ---------------------------------------------------------------------------
+
+test "spec_xml_parser_rejects_malformed_inputs" {
+    // Invalid UTF-8
+    assert match try parse_protocol_xml([0xFFu8, 0xFEu8, 0x3Cu8]) {
+        .Err(.XmlInvalidUtf8) => true,
+        _ => false,
+    }
+    // Empty input
+    assert match try parse_protocol_str("   \n\t  ") {
+        .Err(.XmlMissingProtocolRoot) => true,
+        _ => false,
+    }
+    // Wrong root tag
+    assert match try parse_protocol_str("<interface name=\"x\" version=\"1\"/>") {
+        .Err(.XmlUnexpectedTag { .. }) => true,
+        _ => false,
+    }
+    // Mismatched closing tag
+    assert match try parse_protocol_str("<protocol name=\"p\"><interface name=\"a\" version=\"1\"></protocol>") {
+        .Err(.XmlMismatchedClosingTag { .. }) => true,
+        _ => false,
+    }
+    // Missing required attribute (protocol.name, interface.version)
+    assert match try parse_protocol_str("<protocol/>") {
+        .Err(.XmlMissingAttribute { .. }) => true,
+        _ => false,
+    }
+    assert match try parse_protocol_str("<protocol name=\"p\"><interface name=\"a\"/></protocol>") {
+        .Err(.XmlMissingAttribute { .. }) => true,
+        _ => false,
+    }
+    // Unknown arg type
+    assert match try parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"1\"><request name=\"r\"><arg name=\"x\" type=\"float64\"/></request></interface></protocol>"
+    ) {
+        .Err(.XmlUnknownArgType { .. }) => true,
+        _ => false,
+    }
+    // Invalid integer
+    assert match try parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"notanint\"/></protocol>"
+    ) {
+        .Err(.XmlInvalidInteger { .. }) => true,
+        _ => false,
+    }
+    // Invalid entity
+    assert match try parse_protocol_str("<protocol name=\"&bogus;\"/>") {
+        .Err(.XmlInvalidEntity { .. }) => true,
+        _ => false,
+    }
+    // Invalid enum reference (two dots)
+    assert match try parse_protocol_str(
+        "<protocol name=\"p\"><interface name=\"a\" version=\"1\"><request name=\"r\"><arg name=\"x\" type=\"uint\" enum=\"a.b.c\"/></request></interface></protocol>"
+    ) {
+        .Err(.XmlInvalidEnumRef { .. }) => true,
+        _ => false,
+    }
+    // Truncated comment / unclosed protocol
+    assert match try parse_protocol_str("<!-- unclosed") {
+        .Err(.XmlUnexpectedEof { .. }) => true,
+        _ => false,
+    }
+    assert match try parse_protocol_str("<protocol name=\"p\">") {
+        .Err(.XmlUnexpectedEof { .. }) => true,
+        _ => false,
+    }
+}

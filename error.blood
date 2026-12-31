@@ -1,0 +1,249 @@
+/// Zero-allocation error taxonomy (`WaylandError`) and checked arithmetic,
+/// alignment, and slice utility helpers shared across the Wayland binary wire
+/// codec (`wire.blood`) and XML protocol parser/validator/writer
+/// (`spec.blood`, `spec_xml.blood`, `writer.blood`).
+///
+/// Every `WaylandError` variant is `@derive(Copy, Eq, Show)` so zero-allocation
+/// wire readers/writers and `@budget(max_heap_allocs: 0)` callers stay heap-free
+/// on both success and failure paths.
+namespace wayland_wire
+
+/// All recoverable wire framing, argument decoding/encoding, XML parsing,
+/// and protocol consistency validation errors.
+@derive(Copy, Eq, Show)
+pub enum WaylandError {
+    // -- Binary wire framing & argument codec errors --
+
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked unsigned integer arithmetic overflowed `u64` or protocol bounds.
+    IntegerOverflow
+    /// Message header declared a byte size `< 8` or not a multiple of 4.
+    InvalidMessageSize { pub size: u16 }
+    /// Message header declared more bytes than remained in the stream buffer.
+    MessageTruncated { pub declared: u16, pub available: u64 }
+    /// Signature string contained an unrecognized character or malformed version prefix.
+    InvalidSignatureChar { pub byte: u8, pub offset: u64 }
+    /// Nullable marker `?` preceded a non-nullable argument type or end of signature.
+    InvalidNullableArg { pub arg_kind: u8 }
+    /// A null string (`len == 0`) or null object (`id == 0`) appeared where `allow-null` was false.
+    NullNotAllowed { pub arg_index: u32 }
+    /// Non-empty wire string was missing its mandatory trailing NUL (`0x00`) terminator.
+    StringMissingNul { pub len: u32 }
+    /// Wire string contained an interior NUL byte before its declared terminator.
+    StringEmbeddedNul { pub index: u32 }
+    /// Wire string payload bytes were not valid UTF-8.
+    StringInvalidUtf8
+    /// Non-zero byte encountered inside 4-byte alignment padding in strict mode.
+    NonZeroPadding { pub offset: u64 }
+    /// Unconsumed payload bytes remained after decoding all arguments in the signature.
+    TrailingMessageBytes { pub remaining: u64 }
+    /// Message signature required a file descriptor beyond `available_fds`.
+    MissingFd { pub fd_index: u32, pub available: u32 }
+    /// Caller destination slice was too small to encode the message or argument.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Encoded message exceeded the 16-bit wire length limit (`65532` bytes).
+    MessageTooLarge { pub size: u64 }
+    /// Wire string length (+1 for NUL) exceeded `u32` or message bounds.
+    StringTooLong { pub len: u64 }
+    /// Wire array byte length exceeded `u32` or message bounds.
+    ArrayTooLong { pub len: u64 }
+    /// Writer method called out of sequence (e.g. writing argument outside a message or finishing twice).
+    InvalidWriterState
+    /// Signature table lookup failed to find the requested `(interface, opcode)` entry.
+    UnknownOpcode { pub opcode: u16 }
+
+    // -- XML protocol parser errors --
+
+    /// XML input bytes were not valid UTF-8.
+    XmlInvalidUtf8
+    /// XML syntax error (malformed tag, comment, CDATA, declaration, or attribute).
+    XmlMalformed { pub offset: u64 }
+    /// Unexpected end of XML document while inside an open element or construct.
+    XmlUnexpectedEof { pub offset: u64 }
+    /// Opening tag did not have a matching closing tag.
+    XmlMismatchedClosingTag { pub offset: u64 }
+    /// Element tag was not permitted in the current Wayland XML parent element.
+    XmlUnexpectedTag { pub offset: u64 }
+    /// Document did not contain a root `<protocol name="...">` element.
+    XmlMissingProtocolRoot
+    /// Required XML attribute (`name`, `version`, `type`, `value`) was missing.
+    XmlMissingAttribute { pub offset: u64 }
+    /// XML attribute had an invalid value (e.g. non-boolean `allow-null`/`bitfield`).
+    XmlInvalidAttributeValue { pub offset: u64 }
+    /// XML integer attribute (`version`, `since`, `deprecated-since`, `value`) failed to parse as `u32`.
+    XmlInvalidInteger { pub offset: u64 }
+    /// XML entity or character reference (`&...;`) was unrecognized or out of Unicode range.
+    XmlInvalidEntity { pub offset: u64 }
+    /// `<arg type="...">` did not match any of the 8 Wayland wire types.
+    XmlUnknownArgType { pub offset: u64 }
+    /// `<request type="...">` or `<event type="...">` was not `"destructor"`.
+    XmlUnknownMessageType { pub offset: u64 }
+    /// `<arg enum="...">` had an invalid `enum` or `interface.enum` reference syntax.
+    XmlInvalidEnumRef { pub offset: u64 }
+
+    // -- Protocol consistency validation errors --
+
+    /// Two `<interface>` elements shared the same name.
+    DuplicateInterface { pub index: u32 }
+    /// Two requests or two events within the same interface shared the same name.
+    DuplicateMessage { pub iface_index: u32, pub msg_index: u32 }
+    /// Two `<enum>` definitions within the same interface shared the same name.
+    DuplicateEnum { pub iface_index: u32, pub enum_index: u32 }
+    /// Two `<entry>` items within the same `<enum>` shared the same name.
+    DuplicateEnumEntry { pub iface_index: u32, pub enum_index: u32 }
+    /// Two `<arg>` items within the same message shared the same name.
+    DuplicateArg { pub iface_index: u32, pub msg_index: u32 }
+    /// `<interface>` declared `version == 0` (Wayland versions start at 1).
+    ZeroVersion { pub iface_index: u32 }
+    /// `<arg interface="...">` referenced an interface not defined in the validated protocol set.
+    UnknownInterfaceRef { pub iface_index: u32, pub msg_index: u32, pub arg_index: u32 }
+    /// `allow-null="true"` was set on an argument whose type is neither `string` nor `object`.
+    InvalidAllowNull { pub iface_index: u32, pub msg_index: u32, pub arg_index: u32 }
+    /// `interface="..."` was set on an argument whose type is neither `object` nor `new_id`.
+    InvalidInterfaceOnArg { pub iface_index: u32, pub msg_index: u32, pub arg_index: u32 }
+    /// `enum="..."` was set on an argument whose type is neither `int` nor `uint`.
+    InvalidEnumOnArg { pub iface_index: u32, pub msg_index: u32, pub arg_index: u32 }
+    /// `enum="..."` referenced an enum that does not exist on the target interface.
+    UnknownEnumRef { pub iface_index: u32, pub msg_index: u32, pub arg_index: u32 }
+    /// `since` version decreased relative to the preceding message/entry in the same interface.
+    NonMonotonicSince { pub iface_index: u32, pub msg_index: u32, pub prev: u32, pub found: u32 }
+    /// A message, enum, or entry declared `since == 0` or `since > interface.version`.
+    SinceExceedsInterfaceVersion { pub iface_index: u32, pub since: u32, pub version: u32 }
+    /// A single message declared more than one `new_id` argument.
+    MultipleNewIds { pub iface_index: u32, pub msg_index: u32 }
+    /// An `<event>` was marked `type="destructor"` (only `<request>` may be a destructor).
+    InvalidDestructorEvent { pub iface_index: u32, pub msg_index: u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Checked Arithmetic, Alignment & Byte Slice Utilities
+// ---------------------------------------------------------------------------
+
+/// Checked `a + b` returning `WaylandError.IntegerOverflow` on `u64` wrap.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { WaylandError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Checked 4-byte upward alignment (`(n + 3) & !3`) for Wayland wire strings and arrays.
+@inline(always)
+pub fn align4_u64(n: u64) -> u64 fails { WaylandError } {
+    let rem: u64 = n & 3u64
+    if rem == 0u64 {
+        return n
+    }
+    let pad: u64 = 4u64 - rem
+    checked_add_u64(n, pad)?
+}
+
+/// Number of zero padding bytes (`0..=3`) needed to reach the next 4-byte boundary.
+@inline(always)
+pub fn pad4_len(n: u64) -> u64 {
+    let rem: u64 = n & 3u64
+    if rem == 0u64 { 0u64 } else { 4u64 - rem }
+}
+
+/// Zero-allocation byte-for-byte equality comparison between two `[u8]` slices.
+@inline(always)
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` if byte `b` is XML whitespace (`0x20`, `0x09`, `0x0A`, `0x0D`).
+@inline(always)
+pub fn is_xml_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+/// Zero-allocation slice trim of leading and trailing XML whitespace.
+@inline
+pub fn trim_xml_ws_bytes(src: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = src.len()
+    while start < end && is_xml_ws(src[start]) {
+        start += 1u64
+    }
+    while end > start && is_xml_ws(src[end - 1u64]) {
+        end -= 1u64
+    }
+    src[start..end]
+}
+
+/// Parse an unsigned decimal `u32` from ASCII digits without heap allocation.
+@inline
+pub fn parse_u32_dec_bytes(src: [u8], offset: u64) -> u32 fails { WaylandError } {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        fail .XmlInvalidInteger { offset }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            fail .XmlInvalidInteger { offset }
+        }
+        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 {
+            fail .XmlInvalidInteger { offset }
+        }
+        i += 1u64
+    }
+    acc.to_u32()
+}
+
+/// Parse an unsigned hexadecimal `u32` (without `0x` prefix) without heap allocation.
+@inline
+pub fn parse_u32_hex_bytes(src: [u8], offset: u64) -> u32 fails { WaylandError } {
+    let n: u64 = src.len()
+    if n == 0u64 || n > 8u64 {
+        fail .XmlInvalidInteger { offset }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        let digit: u64 = if b >= 0x30u8 && b <= 0x39u8 {
+            (b - 0x30u8).to_u64()
+        } else if b >= 0x61u8 && b <= 0x66u8 {
+            (b - 0x61u8 + 10u8).to_u64()
+        } else if b >= 0x41u8 && b <= 0x46u8 {
+            (b - 0x41u8 + 10u8).to_u64()
+        } else {
+            fail .XmlInvalidInteger { offset }
+        }
+        acc = (acc << 4u64) | digit
+        i += 1u64
+    }
+    acc.to_u32()
+}
+
+/// Parse an unsigned `u32` supporting both decimal (`42`) and `0x`/`0X` hex (`0x1F`) notation.
+/// Returns `(value, is_hex)`.
+@inline
+pub fn parse_u32_dec_or_hex(src: [u8], offset: u64) -> (u32, bool) fails { WaylandError } {
+    let trimmed: [u8] = trim_xml_ws_bytes(src)
+    if trimmed.len() >= 2u64 && trimmed[0u64] == 0x30u8
+        && (trimmed[1u64] == 0x78u8 || trimmed[1u64] == 0x58u8)
+    {
+        let v: u32 = parse_u32_hex_bytes(trimmed[2u64..trimmed.len()], offset)?
+        return (v, true)
+    }
+    let v: u32 = parse_u32_dec_bytes(trimmed, offset)?
+    (v, false)
+}

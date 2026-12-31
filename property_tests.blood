@@ -1,0 +1,545 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `WireMessageIter`,
+/// `ArgReader`, `SliceWireWriter`, and `validate_wire_stream`, plus `std.Tape`
+/// property tests (wire round-trip, 24.8 fixed-point exactness, XML round-trip)
+/// and zero-trap fuzzing over arbitrary byte inputs.
+namespace wayland_wire
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_encode_and_decode_stream(mut dst: [u8]) -> u64 fails { WaylandError } {
+    // Encode 4 realistic Wayland messages directly into caller slice with 0 heap allocs
+    let sw: SliceWireWriter = SliceWireWriter.new()
+
+    // Msg 0: wl_registry@2.bind(name=7, interface="wl_surface", version=6, id=11) -> "uN" / "usun"
+    sw.begin_message(mut dst, 2u32, 0u16)?
+    sw.write_uint(mut dst, 7u32)?
+    sw.write_untyped_new_id(mut dst, "wl_surface", 6u32, 11u32)?
+    let _ = sw.finish_message(mut dst)?
+
+    // Msg 1: wl_pointer@14.motion + all 8 types mixed -> "iuf?s?onah"
+    sw.begin_message(mut dst, 14u32, 2u16)?
+    sw.write_int(mut dst, -4096i32)?
+    sw.write_uint(mut dst, 999999u32)?
+    sw.write_fixed(mut dst, -384i32)?
+    sw.write_string(mut dst, .Some("cursor-theme-v2"))?
+    sw.write_object(mut dst, 0u32)?
+    sw.write_new_id(mut dst, 15u32)?
+    sw.write_array(mut dst, [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8])?
+    let _ = sw.write_fd()?
+    let _ = sw.finish_message(mut dst)?
+
+    // Msg 2: null string + empty array + server object ID -> "?sa"
+    sw.begin_message(mut dst, 0xFF00_0003u32, 1u16)?
+    sw.write_string(mut dst, .None)?
+    sw.write_array(mut dst, [])?
+    let _ = sw.finish_message(mut dst)?
+
+    // Msg 3: header-only commit -> ""
+    sw.begin_message(mut dst, 11u32, 6u16)?
+    let _ = sw.finish_message(mut dst)?
+
+    let used: u64 = sw.bytes_written()
+    let wire_slice: [u8] = dst[0u64..used]
+
+    // Step A: validate_wire_stream (0 allocs)
+    let count: u64 = validate_wire_stream(wire_slice)?
+    let acc: u64 = count
+
+    // Step B: WireMessageIter + ArgReader full walk (0 allocs)
+    let mit: WireMessageIter = WireMessageIter.new(wire_slice)
+    let idx: u32 = 0u32
+    loop {
+        let .Some(msg) = mit.next()? else { break }
+        acc = acc + msg.header.object_id.to_u64()
+            + msg.header.opcode.to_u64()
+            + msg.header.size.to_u64()
+
+        let sig: [u8] = if idx == 0u32 {
+            "uN"
+        } else if idx == 1u32 {
+            "iuf?s?onah"
+        } else if idx == 2u32 {
+            "?sa"
+        } else {
+            ""
+        }
+        let opts: ArgReadOptions = ArgReadOptions {
+            endian: .Little,
+            available_fds: .Some(1u32),
+            strict_padding: true,
+            validate_utf8: true,
+        }
+        let ar: ArgReader = ArgReader.with_options(msg.payload, sig, opts)?
+        loop {
+            let .Some(arg) = ar.next()? else { break }
+            match arg {
+                .Int(v) => acc = acc + v.cast_unsigned().to_u64(),
+                .Uint(v) => acc = acc + v.to_u64(),
+                .Fixed(v) => acc = acc + v.cast_unsigned().to_u64(),
+                .Str(.Some(bs)) => {
+                    let i: u64 = 0u64
+                    while i < bs.len() {
+                        acc = acc + bs[i].to_u64()
+                        i += 1u64
+                    }
+                }
+                .Str(.None) => acc = acc + 17u64,
+                .Object(o) => acc = acc + o.to_u64(),
+                .NewId(n) => acc = acc + n.to_u64(),
+                .UntypedNewId(u) => {
+                    acc = acc + u.version.to_u64() + u.id.to_u64() + u.interface_name.len()
+                }
+                .Array(arr) => {
+                    let i: u64 = 0u64
+                    while i < arr.len() {
+                        acc = acc + arr[i].to_u64()
+                        i += 1u64
+                    }
+                }
+                .Fd(fd_idx) => acc = acc + fd_idx.to_u64() + 1u64,
+            }
+        }
+        ar.finish()?
+        idx += 1u32
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validate_corrupt(buf: [u8]) -> u64 {
+    match try validate_wire_stream(buf) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+test "budget_zero_alloc_wire_encode_decode_and_validate" {
+    let storage: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let dst: [u8] = storage.slice_mut(0u64, 512u64)
+    let acc: u64 = zero_alloc_encode_and_decode_stream(mut dst)?
+    assert acc > 0u64
+
+    // Error paths also stay 0-alloc
+    let bad: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 0u8]
+    assert zero_alloc_validate_corrupt(bad) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Property Test: Fixed-Point 24.8 Round-Trip Exactness (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+test "prop_fixed_24_8_roundtrip_exact" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let raw: i32 = t.draw<u32>().cast_signed()
+        let as_f: f64 = fixed_to_f64(raw)
+        assert f64_to_fixed(as_f) == raw
+        // Verify integer truncation matches division by 256 toward zero
+        assert fixed_to_int(raw) == raw / 256i32
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Property Test: Arbitrary Wire Message Round-Trip (`SliceWireWriter` & `WireWriter`)
+// ---------------------------------------------------------------------------
+
+test "prop_wire_message_roundtrip_both_writers_and_endians" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let endian: WireEndian = if t.pick(2u64) == 0u64 { .Little } else { .Big }
+    let obj_id: u32 = t.draw<u32>()
+    let opcode: u16 = t.draw<u16>()
+    let n_args: u64 = t.pick(7u64)
+
+    // Record generated types + payloads in parallel vectors for exact check
+    let sig_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let kinds: Vec<u8> = []
+    let ints: Vec<i32> = []
+    let uints: Vec<u32> = []
+    let strs: Vec<Option<Vec<u8>>> = []
+    let arrs: Vec<Vec<u8>> = []
+
+    let ww: WireWriter = WireWriter.with_endian(endian)
+    let slice_storage: Vec<u8> = Vec.filled<u8>(1024u64, 0xEEu8)
+    let dst: [u8] = slice_storage.slice_mut(0u64, 1024u64)
+    let sw: SliceWireWriter = SliceWireWriter.with_endian(endian)
+
+    ww.begin_message(obj_id, opcode)?
+    sw.begin_message(mut dst, obj_id, opcode)?
+
+    let fds: u32 = 0u32
+    let ai: u64 = 0u64
+    while ai < n_args {
+        let kind: u8 = t.pick(8u64).to_u8()
+        kinds.push(kind)
+        if kind == 0u8 {
+            // Int
+            let v: i32 = t.draw<u32>().cast_signed()
+            ints.push(v)
+            sig_buf.push_byte(0x69u8)
+            ww.write_int(v)?
+            sw.write_int(mut dst, v)?
+        } else if kind == 1u8 {
+            // Uint
+            let v: u32 = t.draw<u32>()
+            uints.push(v)
+            sig_buf.push_byte(0x75u8)
+            ww.write_uint(v)?
+            sw.write_uint(mut dst, v)?
+        } else if kind == 2u8 {
+            // Fixed
+            let v: i32 = t.draw<u32>().cast_signed()
+            ints.push(v)
+            sig_buf.push_byte(0x66u8)
+            ww.write_fixed(v)?
+            sw.write_fixed(mut dst, v)?
+        } else if kind == 3u8 {
+            // Nullable String (valid ASCII)
+            sig_buf.push_str("?s")
+            if t.pick(4u64) == 0u64 {
+                strs.push(.None)
+                ww.write_string(.None)?
+                sw.write_string(mut dst, .None)?
+            } else {
+                let slen: u64 = t.pick(20u64)
+                let sb: Vec<u8> = Vec.with_capacity<u8>(slen)
+                let j: u64 = 0u64
+                while j < slen {
+                    sb.push((0x61u64 + t.pick(26u64)).to_u8())
+                    j += 1u64
+                }
+                ww.write_string(.Some(sb.view_of()))?
+                sw.write_string(mut dst, .Some(sb.view_of()))?
+                strs.push(.Some(move sb))
+            }
+        } else if kind == 4u8 {
+            // Nullable Object
+            let v: u32 = if t.pick(3u64) == 0u64 { 0u32 } else { t.draw<u32>() }
+            uints.push(v)
+            sig_buf.push_str("?o")
+            ww.write_object(v)?
+            sw.write_object(mut dst, v)?
+        } else if kind == 5u8 {
+            // NewId (non-zero)
+            let raw_id: u32 = t.draw<u32>()
+            let nid: u32 = if raw_id == 0u32 { 1u32 } else { raw_id }
+            uints.push(nid)
+            sig_buf.push_byte(0x6Eu8)
+            ww.write_new_id(nid)?
+            sw.write_new_id(mut dst, nid)?
+        } else if kind == 6u8 {
+            // Array
+            let alen: u64 = t.pick(20u64)
+            let ab: Vec<u8> = Vec.with_capacity<u8>(alen)
+            let j: u64 = 0u64
+            while j < alen {
+                ab.push(t.draw<u8>())
+                j += 1u64
+            }
+            sig_buf.push_byte(0x61u8)
+            ww.write_array(ab.view_of())?
+            sw.write_array(mut dst, ab.view_of())?
+            arrs.push(move ab)
+        } else {
+            // Fd
+            sig_buf.push_byte(0x68u8)
+            let _ = ww.write_fd()?
+            let _ = sw.write_fd()?
+            fds += 1u32
+        }
+        ai += 1u64
+    }
+
+    let sz_w: u16 = ww.finish_message()?
+    let sz_s: u16 = sw.finish_message(mut dst)?
+    assert sz_w == sz_s
+    let owned: Vec<u8> = ww.finish()?
+    let sliced: [u8] = slice_storage.view_of()[0u64..sw.bytes_written()]
+    assert bytes_eq(owned.view_of(), sliced)
+
+    // Decode and check every field
+    let mit: WireMessageIter = WireMessageIter.with_endian(sliced, endian)
+    let .Some(msg) = mit.next()? else { assert false }
+    assert msg.header.object_id == obj_id
+    assert msg.header.opcode == opcode
+    assert msg.header.size == sz_s
+
+    let opts: ArgReadOptions = ArgReadOptions {
+        endian,
+        available_fds: .Some(fds),
+        strict_padding: true,
+        validate_utf8: true,
+    }
+    let ar: ArgReader = ArgReader.with_options(msg.payload, sig_buf.view_of(), opts)?
+    let ii: u64 = 0u64
+    let ui: u64 = 0u64
+    let si: u64 = 0u64
+    let ari: u64 = 0u64
+    let fi: u32 = 0u32
+    let ki: u64 = 0u64
+    while ki < kinds.len() {
+        let .Some(arg) = ar.next()? else { assert false }
+        let k: u8 = kinds[ki]
+        if k == 0u8 {
+            assert match arg { .Int(v) => v == ints[ii], _ => false }
+            ii += 1u64
+        } else if k == 1u8 {
+            assert match arg { .Uint(v) => v == uints[ui], _ => false }
+            ui += 1u64
+        } else if k == 2u8 {
+            assert match arg { .Fixed(v) => v == ints[ii], _ => false }
+            ii += 1u64
+        } else if k == 3u8 {
+            match strs[si] {
+                .None => assert match arg { .Str(.None) => true, _ => false },
+                .Some(exp) => assert match arg { .Str(.Some(got)) => bytes_eq(got, exp.view_of()), _ => false },
+            }
+            si += 1u64
+        } else if k == 4u8 {
+            assert match arg { .Object(v) => v == uints[ui], _ => false }
+            ui += 1u64
+        } else if k == 5u8 {
+            assert match arg { .NewId(v) => v == uints[ui], _ => false }
+            ui += 1u64
+        } else if k == 6u8 {
+            assert match arg { .Array(got) => bytes_eq(got, arrs[ari].view_of()), _ => false }
+            ari += 1u64
+        } else {
+            assert match arg { .Fd(idx) => idx == fi, _ => false }
+            fi += 1u32
+        }
+        ki += 1u64
+    }
+    assert ar.next()? is .None
+    ar.finish()?
+    assert mit.next()? is .None
+}
+
+// ---------------------------------------------------------------------------
+// 4. Property Test: Generated Protocol XML Round-Trip & Signature Validity
+// ---------------------------------------------------------------------------
+
+test "prop_protocol_xml_roundtrip_and_signature_table" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ver: u32 = (t.pick(5u64) + 1u64).to_u32()
+    let n_reqs: u64 = t.pick(4u64) + 1u64
+    let reqs: Vec<MessageSpec> = []
+    let cur_since: u32 = 1u32
+    let ri: u64 = 0u64
+    while ri < n_reqs {
+        let bump: u32 = t.pick(2u64).to_u32()
+        if cur_since + bump <= ver {
+            cur_since = cur_since + bump
+        }
+        let n_args: u64 = t.pick(4u64)
+        let args: Vec<ArgSpec> = []
+        let used_new_id: bool = false
+        let ai: u64 = 0u64
+        while ai < n_args {
+            let pick: u64 = t.pick(8u64)
+            let atype: SpecArgType = match pick {
+                0u64 => .Int,
+                1u64 => .Uint,
+                2u64 => .Fixed,
+                3u64 => .String,
+                4u64 => .Object,
+                5u64 => if used_new_id { .Uint } else {
+                    used_new_id = true
+                    .NewId
+                },
+                6u64 => .Array,
+                _ => .Fd,
+            }
+            let allow_null: bool = atype.is_nullable() && t.pick(2u64) == 1u64
+            let iface_ref: Option<str> = if atype == .Object || (atype == .NewId && t.pick(2u64) == 1u64) {
+                .Some("wl_gen_obj")
+            } else {
+                .None
+            }
+            args.push(ArgSpec {
+                name: "a_${ai}",
+                arg_type: atype,
+                interface: iface_ref,
+                allow_null,
+                enum_ref: .None,
+                summary: .Some("arg ${ai} summary"),
+                description: .None,
+            })
+            ai += 1u64
+        }
+        reqs.push(MessageSpec {
+            name: "req_${ri}",
+            is_destructor: ri + 1u64 == n_reqs && t.pick(2u64) == 1u64,
+            since: cur_since,
+            deprecated_since: .None,
+            description: .Some(Description { summary: .Some("req ${ri}"), body: .None }),
+            args: move args,
+        })
+        ri += 1u64
+    }
+
+    let en: EnumSpec = EnumSpec {
+        name: "flags",
+        since: 1u32,
+        bitfield: t.pick(2u64) == 1u64,
+        description: .None,
+        entries: [
+            EnumEntry {
+                name: "none",
+                value: 0u32,
+                value_is_hex: false,
+                since: 1u32,
+                deprecated_since: .None,
+                summary: .None,
+                description: .None,
+            },
+            EnumEntry {
+                name: "mask",
+                value: (t.draw<u16>().to_u32() | 1u32),
+                value_is_hex: t.pick(2u64) == 1u64,
+                since: 1u32,
+                deprecated_since: .None,
+                summary: .Some("bit"),
+                description: .None,
+            },
+        ],
+    }
+
+    let proto: Protocol = Protocol {
+        name: "gen_proto",
+        copyright: .Some("MIT Test"),
+        description: .None,
+        interfaces: [
+            InterfaceSpec {
+                name: "wl_gen_obj",
+                version: ver,
+                description: .Some(Description { summary: .Some("generated"), body: .Some("Body text.") }),
+                requests: move reqs,
+                events: [],
+                enums: [move en],
+            },
+        ],
+    }
+
+    validate_protocol(proto, ValidationOptions.strict())?
+    let xml: str = write_protocol_xml(proto)
+    let reparsed: Protocol = parse_protocol_str(xml)?
+    assert proto == reparsed
+
+    // Every generated signature parses cleanly with SigIter
+    let tbl: SignatureTable = SignatureTable.from_protocol(reparsed)
+    let i: u16 = 0u16
+    while i.to_u64() < n_reqs {
+        let .Some(entry) = tbl.lookup_request("wl_gen_obj", i) else { assert false }
+        let sit: SigIter = SigIter.from_str(entry.signature)?
+        loop {
+            let .Some(_) = sit.next()? else { break }
+        }
+        i += 1u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Fuzz Tests: Zero Traps on Arbitrary Wire & XML Bytes
+// ---------------------------------------------------------------------------
+
+test "fuzz_wire_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        buf.push(t.draw<u8>())
+        i += 1u64
+    }
+    let raw: [u8] = buf.view_of()
+
+    let validated_count: Option<u64> = match try validate_wire_stream(raw) {
+        .Ok(n) => .Some(n),
+        .Err(_) => .None,
+    }
+    let _ = try validate_wire_stream_with_endian(raw, .Big)
+    let _ = try SigIter.new(raw)
+
+    let mit: WireMessageIter = WireMessageIter.new(raw)
+    let seen: u64 = 0u64
+    loop {
+        match try mit.next() {
+            .Ok(.Some(msg)) => {
+                seen += 1u64
+                match try msg.arg_reader_str("iuf?s?oNah") {
+                    .Ok(ar_init) => {
+                        let ar: ArgReader = ar_init
+                        loop {
+                            match try ar.next() {
+                                .Ok(.Some(_)) => {}
+                                _ => break,
+                            }
+                        }
+                        let _ = try ar.finish()
+                    }
+                    .Err(_) => {}
+                }
+            }
+            _ => break,
+        }
+    }
+    if validated_count is .Some(n) {
+        assert seen == n
+    } else {
+        assert seen <= raw.len() / WIRE_HEADER_LEN
+    }
+}
+
+test "fuzz_xml_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(128u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        // Bias toward XML-like characters to exercise tag/attr/entity/comment branches deeply
+        let r: u64 = t.pick(20u64)
+        let b: u8 = if r == 0u64 {
+            0x3Cu8 // '<'
+        } else if r == 1u64 {
+            0x3Eu8 // '>'
+        } else if r == 2u64 {
+            0x2Fu8 // '/'
+        } else if r == 3u64 {
+            0x3Du8 // '='
+        } else if r == 4u64 {
+            0x22u8 // '"'
+        } else if r == 5u64 {
+            0x26u8 // '&'
+        } else if r == 6u64 {
+            0x3Bu8 // ';'
+        } else if r == 7u64 {
+            0x21u8 // '!'
+        } else if r == 8u64 {
+            0x2Du8 // '-'
+        } else if r == 9u64 {
+            0x3Fu8 // '?'
+        } else {
+            t.draw<u8>()
+        }
+        buf.push(b)
+        i += 1u64
+    }
+    let ok_roundtrip: bool = match try parse_protocol_xml(buf.view_of()) {
+        .Ok(p) => {
+            let _ = try validate_protocol(p, ValidationOptions.strict())
+            let emitted: str = write_protocol_xml(p)
+            match try parse_protocol_str(emitted) {
+                .Ok(p2) => p == p2,
+                .Err(_) => false,
+            }
+        }
+        .Err(_) => true,
+    }
+    assert ok_roundtrip
+}

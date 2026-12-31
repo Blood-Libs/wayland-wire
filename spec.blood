@@ -1,0 +1,840 @@
+/// Wayland XML Protocol Specification AST (`Protocol`, `InterfaceSpec`, `MessageSpec`,
+/// `ArgSpec`, `SpecArgType`, `EnumRef`, `EnumSpec`, `EnumEntry`, `Description`),
+/// consistency validator (`validate_protocol`, `validate_protocols`), wire signature
+/// generator (`MessageSpec.wire_signature`), and O(1) signature lookup table
+/// (`SignatureTable`) backed by `std.SecureMap`.
+namespace wayland_wire
+
+// ---------------------------------------------------------------------------
+// Protocol AST Types
+// ---------------------------------------------------------------------------
+
+/// Optional short summary and long descriptive body attached to Wayland XML elements.
+@derive(Eq, Show)
+pub struct Description {
+    pub summary: Option<str>
+    pub body: Option<str>
+}
+
+/// Construct an empty `Description`.
+pub fn Description.empty() -> Description {
+    Description { summary: .None, body: .None }
+}
+
+/// The 8 Wayland wire argument types permitted in `<arg type="...">`.
+@derive(Copy, Eq, Show)
+pub enum SpecArgType {
+    Int
+    Uint
+    Fixed
+    String
+    Object
+    NewId
+    Array
+    Fd
+}
+
+/// Returns `true` if the Wayland spec permits `allow-null="true"` on this argument type (`string` or `object`).
+@inline(always)
+pub fn SpecArgType.is_nullable(t: SpecArgType) -> bool {
+    t == .String || t == .Object
+}
+
+/// Returns the canonical Wayland XML `type="..."` string for `t`.
+@inline
+pub fn SpecArgType.as_xml_name(t: SpecArgType) -> str {
+    match t {
+        .Int => "int",
+        .Uint => "uint",
+        .Fixed => "fixed",
+        .String => "string",
+        .Object => "object",
+        .NewId => "new_id",
+        .Array => "array",
+        .Fd => "fd",
+    }
+}
+
+/// Reference to a Wayland `<enum>` in `<arg enum="...">`, either local (`"error"`)
+/// or cross-interface (`"wl_shm.format"`).
+@derive(Eq, Show)
+pub struct EnumRef {
+    pub interface: Option<str>
+    pub name: str
+}
+
+/// Parse an `<arg enum="...">` value into an `EnumRef`, validating at most one `.` separator.
+pub fn EnumRef.parse(raw: str, offset: u64) -> EnumRef fails { WaylandError } {
+    let bs: [u8] = raw
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        fail .XmlInvalidEnumRef { offset }
+    }
+    let dot: u64 = std.bytes.find_byte(bs, 0u64, n, 0x2Eu8) // '.'
+    if dot >= n {
+        return EnumRef { interface: .None, name: raw.clone() }
+    }
+    if dot == 0u64 || dot + 1u64 >= n {
+        fail .XmlInvalidEnumRef { offset }
+    }
+    // Reject more than one '.'
+    let dot2: u64 = std.bytes.find_byte(bs, dot + 1u64, n, 0x2Eu8)
+    if dot2 < n {
+        fail .XmlInvalidEnumRef { offset }
+    }
+    let iface: str = std.bytes.to_str(bs[0u64..dot]) catch {
+        std.Malformed { .. } => fail .XmlInvalidUtf8,
+    }
+    let ename: str = std.bytes.to_str(bs[dot + 1u64..n]) catch {
+        std.Malformed { .. } => fail .XmlInvalidUtf8,
+    }
+    EnumRef { interface: .Some(iface), name: ename }
+}
+
+/// Format an `EnumRef` back to `"name"` or `"interface.name"`.
+pub fn EnumRef.format(r: EnumRef) -> str {
+    match r.interface {
+        .Some(iface) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(iface.len() + 1u64 + r.name.len())
+            out.push_str(iface)
+            out.push_byte(0x2Eu8)
+            out.push_str(r.name)
+            out.into_str() ?? r.name.clone()
+        }
+        .None => r.name.clone(),
+    }
+}
+
+/// Single `<arg .../>` inside a `<request>` or `<event>`.
+@derive(Eq, Show)
+pub struct ArgSpec {
+    pub name: str
+    pub arg_type: SpecArgType
+    pub interface: Option<str>
+    pub allow_null: bool
+    pub enum_ref: Option<EnumRef>
+    pub summary: Option<str>
+    pub description: Option<Description>
+}
+
+/// Single `<request>` or `<event>` inside an `<interface>`.
+@derive(Eq, Show)
+pub struct MessageSpec {
+    pub name: str
+    pub is_destructor: bool
+    pub since: u32
+    pub deprecated_since: Option<u32>
+    pub description: Option<Description>
+    pub args: Vec<ArgSpec>
+}
+
+/// Single `<entry>` inside an `<enum>`.
+@derive(Eq, Show)
+pub struct EnumEntry {
+    pub name: str
+    pub value: u32
+    pub value_is_hex: bool
+    pub since: u32
+    pub deprecated_since: Option<u32>
+    pub summary: Option<str>
+    pub description: Option<Description>
+}
+
+/// Single `<enum>` inside an `<interface>`.
+@derive(Eq, Show)
+pub struct EnumSpec {
+    pub name: str
+    pub since: u32
+    pub bitfield: bool
+    pub description: Option<Description>
+    pub entries: Vec<EnumEntry>
+}
+
+/// Single `<interface name="..." version="...">` inside a `<protocol>`.
+@derive(Eq, Show)
+pub struct InterfaceSpec {
+    pub name: str
+    pub version: u32
+    pub description: Option<Description>
+    pub requests: Vec<MessageSpec>
+    pub events: Vec<MessageSpec>
+    pub enums: Vec<EnumSpec>
+}
+
+/// Parsed Wayland XML `<protocol name="...">` specification.
+@derive(Eq, Show)
+pub struct Protocol {
+    pub name: str
+    pub copyright: Option<str>
+    pub description: Option<Description>
+    pub interfaces: Vec<InterfaceSpec>
+}
+
+/// Find an interface by name within a `Protocol`.
+pub fn Protocol.find_interface(proto: Protocol, name: str) -> Option<view InterfaceSpec> {
+    let i: u64 = 0u64
+    let n: u64 = proto.interfaces.len()
+    while i < n {
+        if proto.interfaces[i].name == name {
+            return proto.interfaces.get_view(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Find a request by name within an `InterfaceSpec`, returning its opcode (`0..len`).
+pub fn InterfaceSpec.find_request_opcode(iface: InterfaceSpec, name: str) -> Option<u16> {
+    let i: u64 = 0u64
+    let n: u64 = iface.requests.len()
+    while i < n {
+        if iface.requests[i].name == name {
+            return .Some(i.to_u16())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Find an event by name within an `InterfaceSpec`, returning its opcode (`0..len`).
+pub fn InterfaceSpec.find_event_opcode(iface: InterfaceSpec, name: str) -> Option<u16> {
+    let i: u64 = 0u64
+    let n: u64 = iface.events.len()
+    while i < n {
+        if iface.events[i].name == name {
+            return .Some(i.to_u16())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Find an enum by name within an `InterfaceSpec`.
+pub fn InterfaceSpec.find_enum(iface: InterfaceSpec, name: str) -> Option<view EnumSpec> {
+    let i: u64 = 0u64
+    let n: u64 = iface.enums.len()
+    while i < n {
+        if iface.enums[i].name == name {
+            return iface.enums.get_view(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Wire Signature Generation (libwayland / wayland-scanner format)
+// ---------------------------------------------------------------------------
+
+/// Generate the canonical libwayland wire signature for `msg`, including leading `since`
+/// version prefix when `msg.since > 1` (e.g. `"2?os"`, `"usun"`, `"ifsaoh"`).
+///
+/// Untyped `new_id` arguments (where `interface` is `.None`) expand to `"sun"`
+/// (`interface: string`, `version: uint`, `id: new_id`), matching `wayland-scanner`.
+pub fn MessageSpec.wire_signature(msg: MessageSpec) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.args.len() * 2u64 + 4u64)
+    if msg.since > 1u32 {
+        out.push_u64(msg.since.to_u64())
+    }
+    append_msg_sig_args(msg, mut out)
+    out.into_str() ?? ""
+}
+
+/// Generate the wire signature for `msg` without any leading `since` version digits.
+pub fn MessageSpec.wire_signature_no_since(msg: MessageSpec) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.args.len() * 2u64)
+    append_msg_sig_args(msg, mut out)
+    out.into_str() ?? ""
+}
+
+priv fn append_msg_sig_args(msg: MessageSpec, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    let n: u64 = msg.args.len()
+    while i < n {
+        let a: view ArgSpec = msg.args[i]
+        if a.allow_null && a.arg_type.is_nullable() {
+            out.push_byte(0x3Fu8) // '?'
+        }
+        match a.arg_type {
+            .Int => out.push_byte(0x69u8),
+            .Uint => out.push_byte(0x75u8),
+            .Fixed => out.push_byte(0x66u8),
+            .String => out.push_byte(0x73u8),
+            .Object => out.push_byte(0x6Fu8),
+            .NewId => {
+                if a.interface is .None {
+                    out.push_byte(0x73u8) // 's'
+                    out.push_byte(0x75u8) // 'u'
+                }
+                out.push_byte(0x6Eu8) // 'n'
+            }
+            .Array => out.push_byte(0x61u8),
+            .Fd => out.push_byte(0x68u8),
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `true` if `msg` has at least one `fd` argument.
+pub fn MessageSpec.fd_count(msg: MessageSpec) -> u32 {
+    let c: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = msg.args.len()
+    while i < n {
+        if msg.args[i].arg_type == .Fd {
+            c += 1u32
+        }
+        i += 1u64
+    }
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Protocol Consistency Validator
+// ---------------------------------------------------------------------------
+
+/// Configuration flags for `validate_protocol` and `validate_protocols`.
+@derive(Copy, Eq, Show)
+pub struct ValidationOptions {
+    /// Allow `interface="..."` and cross-interface `enum="iface.name"` references to
+    /// interfaces defined outside the validated protocol set (useful when validating a
+    /// standalone extension such as `xdg-shell.xml` without `wayland.xml`).
+    pub allow_external_interfaces: bool
+    /// Enforce monotonic non-decreasing `since` versions across requests/events/entries.
+    pub enforce_monotonic_since: bool
+    /// Enforce at most one `new_id` argument per message (standard Wayland rule).
+    pub enforce_single_new_id: bool
+    /// Allow `<event type="destructor">` (enabled by default; used by `wl_callback.done`
+    /// in the official `wayland.xml`). Set `false` for legacy pre-1.23 strictness.
+    pub allow_destructor_events: bool
+}
+
+/// Strict validation options suitable for self-contained protocols (e.g. `wayland.xml`)
+/// or complete protocol sets (`[wayland, xdg_shell, ...]`).
+pub fn ValidationOptions.strict() -> ValidationOptions {
+    ValidationOptions {
+        allow_external_interfaces: false,
+        enforce_monotonic_since: true,
+        enforce_single_new_id: true,
+        allow_destructor_events: true,
+    }
+}
+
+/// Standalone extension validation options allowing references to core interfaces
+/// such as `wl_surface`, `wl_seat`, and `wl_output`.
+pub fn ValidationOptions.extension() -> ValidationOptions {
+    ValidationOptions {
+        allow_external_interfaces: true,
+        enforce_monotonic_since: true,
+        enforce_single_new_id: true,
+        allow_destructor_events: true,
+    }
+}
+
+priv fn sip_key_wayland() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x57u8, 0x6Cu8, 0x57u8, 0x69u8, 0x72u8, 0x65u8, 0x56u8, 0x31u8,
+        0x91u8, 0x42u8, 0xA7u8, 0x3Cu8, 0x18u8, 0xD5u8, 0x6Eu8, 0x0Fu8,
+    ])
+}
+
+/// Validate a single Wayland `Protocol` with the specified `ValidationOptions`.
+pub fn validate_protocol(proto: Protocol, opts: ValidationOptions) fails { WaylandError } {
+    // Build interface name -> (index, version) map and check duplicate interfaces & version >= 1
+    let iface_map: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key_wayland())
+    let n_ifaces: u64 = proto.interfaces.len()
+    let ii: u64 = 0u64
+    while ii < n_ifaces {
+        let iface: view InterfaceSpec = proto.interfaces[ii]
+        if iface.version == 0u32 {
+            fail .ZeroVersion { iface_index: ii.to_u32() }
+        }
+        if iface_map.contains(iface.name) {
+            fail .DuplicateInterface { index: ii.to_u32() }
+        }
+        iface_map.insert(iface.name.clone(), ii)
+        ii += 1u64
+    }
+
+    // Validate each interface
+    ii = 0u64
+    while ii < n_ifaces {
+        let iface: view InterfaceSpec = proto.interfaces[ii]
+        validate_interface_enums(iface, ii.to_u32(), opts)?
+        validate_interface_messages(
+            proto,
+            iface_map,
+            iface,
+            ii.to_u32(),
+            false,
+            opts,
+        )?
+        validate_interface_messages(
+            proto,
+            iface_map,
+            iface,
+            ii.to_u32(),
+            true,
+            opts,
+        )?
+        ii += 1u64
+    }
+}
+
+/// Validate a combined set of protocols together (e.g. `wayland.xml` + `xdg-shell.xml`),
+/// resolving cross-protocol `interface="..."` and `enum="iface.enum"` references across all
+/// protocols in the slice.
+pub fn validate_protocols(protos: [Protocol], opts: ValidationOptions) fails { WaylandError } {
+    // Map interface name -> (proto_idx, iface_idx) packed into u64: (proto_idx << 32) | iface_idx
+    let iface_map: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key_wayland())
+    let pi: u64 = 0u64
+    let global_iface: u32 = 0u32
+    while pi < protos.len() {
+        let p: view Protocol = protos[pi]
+        let ii: u64 = 0u64
+        while ii < p.interfaces.len() {
+            let iface: view InterfaceSpec = p.interfaces[ii]
+            if iface.version == 0u32 {
+                fail .ZeroVersion { iface_index: global_iface }
+            }
+            if iface_map.contains(iface.name) {
+                fail .DuplicateInterface { index: global_iface }
+            }
+            let packed: u64 = (pi << 32u64) | ii
+            iface_map.insert(iface.name.clone(), packed)
+            global_iface += 1u32
+            ii += 1u64
+        }
+        pi += 1u64
+    }
+
+    pi = 0u64
+    global_iface = 0u32
+    while pi < protos.len() {
+        let p: view Protocol = protos[pi]
+        let ii: u64 = 0u64
+        while ii < p.interfaces.len() {
+            let iface: view InterfaceSpec = p.interfaces[ii]
+            validate_interface_enums(iface, global_iface, opts)?
+            validate_interface_messages_multi(protos, iface_map, iface, global_iface, false, opts)?
+            validate_interface_messages_multi(protos, iface_map, iface, global_iface, true, opts)?
+            global_iface += 1u32
+            ii += 1u64
+        }
+        pi += 1u64
+    }
+}
+
+priv fn validate_interface_enums(
+    iface: InterfaceSpec,
+    iface_index: u32,
+    opts: ValidationOptions,
+) fails { WaylandError } {
+    let seen_enums: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key_wayland())
+    let ei: u64 = 0u64
+    while ei < iface.enums.len() {
+        let en: view EnumSpec = iface.enums[ei]
+        if en.since == 0u32 || en.since > iface.version {
+            fail .SinceExceedsInterfaceVersion {
+                iface_index,
+                since: en.since,
+                version: iface.version,
+            }
+        }
+        if seen_enums.contains(en.name) {
+            fail .DuplicateEnum { iface_index, enum_index: ei.to_u32() }
+        }
+        seen_enums.insert(en.name.clone(), ei)
+
+        let seen_entries: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key_wayland())
+        let ti: u64 = 0u64
+        while ti < en.entries.len() {
+            let ent: view EnumEntry = en.entries[ti]
+            if ent.since == 0u32 || ent.since > iface.version {
+                fail .SinceExceedsInterfaceVersion {
+                    iface_index,
+                    since: ent.since,
+                    version: iface.version,
+                }
+            }
+            if seen_entries.contains(ent.name) {
+                fail .DuplicateEnumEntry { iface_index, enum_index: ei.to_u32() }
+            }
+            seen_entries.insert(ent.name.clone(), ti)
+            let _ = opts
+            ti += 1u64
+        }
+        ei += 1u64
+    }
+}
+
+priv fn validate_interface_messages(
+    proto: Protocol,
+    iface_map: std.SecureMap<str, u64>,
+    iface: InterfaceSpec,
+    iface_index: u32,
+    is_event: bool,
+    opts: ValidationOptions,
+) fails { WaylandError } {
+    let msgs: [MessageSpec] = if is_event { iface.events.view_of() } else { iface.requests.view_of() }
+    let seen_msgs: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key_wayland())
+    let prev_since: u32 = 1u32
+    let mi: u64 = 0u64
+    while mi < msgs.len() {
+        let msg: view MessageSpec = msgs[mi]
+        if is_event && msg.is_destructor && !opts.allow_destructor_events {
+            fail .InvalidDestructorEvent { iface_index, msg_index: mi.to_u32() }
+        }
+        if msg.since == 0u32 || msg.since > iface.version {
+            fail .SinceExceedsInterfaceVersion {
+                iface_index,
+                since: msg.since,
+                version: iface.version,
+            }
+        }
+        if opts.enforce_monotonic_since && mi > 0u64 && msg.since < prev_since {
+            fail .NonMonotonicSince {
+                iface_index,
+                msg_index: mi.to_u32(),
+                prev: prev_since,
+                found: msg.since,
+            }
+        }
+        prev_since = msg.since
+
+        if seen_msgs.contains(msg.name) {
+            fail .DuplicateMessage { iface_index, msg_index: mi.to_u32() }
+        }
+        seen_msgs.insert(msg.name.clone(), mi)
+
+        let seen_args: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key_wayland())
+        let new_id_count: u32 = 0u32
+        let ai: u64 = 0u64
+        while ai < msg.args.len() {
+            let arg: view ArgSpec = msg.args[ai]
+            if seen_args.contains(arg.name) {
+                fail .DuplicateArg { iface_index, msg_index: mi.to_u32() }
+            }
+            seen_args.insert(arg.name.clone(), ai)
+
+            if arg.allow_null && !arg.arg_type.is_nullable() {
+                fail .InvalidAllowNull { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+            }
+            if arg.arg_type == .NewId {
+                new_id_count += 1u32
+                if opts.enforce_single_new_id && new_id_count > 1u32 {
+                    fail .MultipleNewIds { iface_index, msg_index: mi.to_u32() }
+                }
+            }
+            if arg.interface is .Some(ref_iface) {
+                if arg.arg_type != .Object && arg.arg_type != .NewId {
+                    fail .InvalidInterfaceOnArg { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                }
+                if !opts.allow_external_interfaces && !iface_map.contains(ref_iface) {
+                    fail .UnknownInterfaceRef { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                }
+            }
+            if arg.enum_ref is .Some(eref) {
+                if arg.arg_type != .Int && arg.arg_type != .Uint {
+                    fail .InvalidEnumOnArg { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                }
+                match eref.interface {
+                    .None => {
+                        if iface.find_enum(eref.name) is .None {
+                            fail .UnknownEnumRef { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                        }
+                    }
+                    .Some(target_name) => {
+                        match iface_map.get_cloned_str(target_name) {
+                            .Some(target_idx) => {
+                                if proto.interfaces[target_idx].find_enum(eref.name) is .None {
+                                    fail .UnknownEnumRef { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                                }
+                            }
+                            .None => {
+                                if !opts.allow_external_interfaces {
+                                    fail .UnknownInterfaceRef { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ai += 1u64
+        }
+        mi += 1u64
+    }
+}
+
+priv fn validate_interface_messages_multi(
+    protos: [Protocol],
+    iface_map: std.SecureMap<str, u64>,
+    iface: InterfaceSpec,
+    iface_index: u32,
+    is_event: bool,
+    opts: ValidationOptions,
+) fails { WaylandError } {
+    let msgs: [MessageSpec] = if is_event { iface.events.view_of() } else { iface.requests.view_of() }
+    let seen_msgs: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key_wayland())
+    let prev_since: u32 = 1u32
+    let mi: u64 = 0u64
+    while mi < msgs.len() {
+        let msg: view MessageSpec = msgs[mi]
+        if is_event && msg.is_destructor && !opts.allow_destructor_events {
+            fail .InvalidDestructorEvent { iface_index, msg_index: mi.to_u32() }
+        }
+        if msg.since == 0u32 || msg.since > iface.version {
+            fail .SinceExceedsInterfaceVersion {
+                iface_index,
+                since: msg.since,
+                version: iface.version,
+            }
+        }
+        if opts.enforce_monotonic_since && mi > 0u64 && msg.since < prev_since {
+            fail .NonMonotonicSince {
+                iface_index,
+                msg_index: mi.to_u32(),
+                prev: prev_since,
+                found: msg.since,
+            }
+        }
+        prev_since = msg.since
+
+        if seen_msgs.contains(msg.name) {
+            fail .DuplicateMessage { iface_index, msg_index: mi.to_u32() }
+        }
+        seen_msgs.insert(msg.name.clone(), mi)
+
+        let seen_args: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key_wayland())
+        let new_id_count: u32 = 0u32
+        let ai: u64 = 0u64
+        while ai < msg.args.len() {
+            let arg: view ArgSpec = msg.args[ai]
+            if seen_args.contains(arg.name) {
+                fail .DuplicateArg { iface_index, msg_index: mi.to_u32() }
+            }
+            seen_args.insert(arg.name.clone(), ai)
+
+            if arg.allow_null && !arg.arg_type.is_nullable() {
+                fail .InvalidAllowNull { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+            }
+            if arg.arg_type == .NewId {
+                new_id_count += 1u32
+                if opts.enforce_single_new_id && new_id_count > 1u32 {
+                    fail .MultipleNewIds { iface_index, msg_index: mi.to_u32() }
+                }
+            }
+            if arg.interface is .Some(ref_iface) {
+                if arg.arg_type != .Object && arg.arg_type != .NewId {
+                    fail .InvalidInterfaceOnArg { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                }
+                if !opts.allow_external_interfaces && !iface_map.contains(ref_iface) {
+                    fail .UnknownInterfaceRef { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                }
+            }
+            if arg.enum_ref is .Some(eref) {
+                if arg.arg_type != .Int && arg.arg_type != .Uint {
+                    fail .InvalidEnumOnArg { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                }
+                match eref.interface {
+                    .None => {
+                        if iface.find_enum(eref.name) is .None {
+                            fail .UnknownEnumRef { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                        }
+                    }
+                    .Some(target_name) => {
+                        match iface_map.get_cloned_str(target_name) {
+                            .Some(packed) => {
+                                let tp: u64 = packed >> 32u64
+                                let ti: u64 = packed & 0xFFFF_FFFFu64
+                                if protos[tp].interfaces[ti].find_enum(eref.name) is .None {
+                                    fail .UnknownEnumRef { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                                }
+                            }
+                            .None => {
+                                if !opts.allow_external_interfaces {
+                                    fail .UnknownInterfaceRef { iface_index, msg_index: mi.to_u32(), arg_index: ai.to_u32() }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ai += 1u64
+        }
+        mi += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire Signature Dispatch Table (`SignatureTable`)
+// ---------------------------------------------------------------------------
+
+/// Precomputed wire metadata for one request or event `(interface, opcode)`.
+@derive(Eq, Show)
+pub struct SignatureEntry {
+    pub interface_name: str
+    pub is_event: bool
+    pub opcode: u16
+    pub message_name: str
+    pub since: u32
+    pub is_destructor: bool
+    pub fd_count: u32
+    pub signature: str
+}
+
+/// Request and event signature entries indexed by opcode for a single Wayland interface.
+@derive(Eq, Show)
+pub struct InterfaceSigTable {
+    pub name: str
+    pub version: u32
+    pub requests: Vec<SignatureEntry>
+    pub events: Vec<SignatureEntry>
+}
+
+/// O(1) `(interface, is_event, opcode)` -> wire signature dispatch table generated
+/// from one or more parsed Wayland XML `Protocol` specifications.
+pub struct SignatureTable {
+    priv index: std.SecureMap<str, u64>
+    pub interfaces: Vec<InterfaceSigTable>
+    priv total_entries: u64
+}
+
+/// Create an empty `SignatureTable`.
+pub fn SignatureTable.new() -> SignatureTable {
+    SignatureTable {
+        index: std.SecureMap.with_key(sip_key_wayland()),
+        interfaces: [],
+        total_entries: 0u64,
+    }
+}
+
+/// Build a `SignatureTable` from a single parsed `Protocol`.
+pub fn SignatureTable.from_protocol(proto: Protocol) -> SignatureTable {
+    let table: SignatureTable = SignatureTable.new()
+    table.register_protocol(proto)
+    table
+}
+
+/// Build a `SignatureTable` from multiple parsed `Protocol` specifications.
+pub fn SignatureTable.from_protocols(protos: [Protocol]) -> SignatureTable {
+    let table: SignatureTable = SignatureTable.new()
+    let i: u64 = 0u64
+    while i < protos.len() {
+        table.register_protocol(protos[i])
+        i += 1u64
+    }
+    table
+}
+
+/// Register all interfaces, requests, and events of `proto` into `table`.
+pub fn SignatureTable.register_protocol(mut table: SignatureTable, proto: Protocol) {
+    let ii: u64 = 0u64
+    while ii < proto.interfaces.len() {
+        let iface: view InterfaceSpec = proto.interfaces[ii]
+        let reqs: Vec<SignatureEntry> = Vec.with_capacity<SignatureEntry>(iface.requests.len())
+        let ri: u64 = 0u64
+        while ri < iface.requests.len() {
+            let m: view MessageSpec = iface.requests[ri]
+            reqs.push(SignatureEntry {
+                interface_name: iface.name.clone(),
+                is_event: false,
+                opcode: ri.to_u16(),
+                message_name: m.name.clone(),
+                since: m.since,
+                is_destructor: m.is_destructor,
+                fd_count: m.fd_count(),
+                signature: m.wire_signature(),
+            })
+            table.total_entries += 1u64
+            ri += 1u64
+        }
+
+        let evs: Vec<SignatureEntry> = Vec.with_capacity<SignatureEntry>(iface.events.len())
+        let ei: u64 = 0u64
+        while ei < iface.events.len() {
+            let m: view MessageSpec = iface.events[ei]
+            evs.push(SignatureEntry {
+                interface_name: iface.name.clone(),
+                is_event: true,
+                opcode: ei.to_u16(),
+                message_name: m.name.clone(),
+                since: m.since,
+                is_destructor: m.is_destructor,
+                fd_count: m.fd_count(),
+                signature: m.wire_signature(),
+            })
+            table.total_entries += 1u64
+            ei += 1u64
+        }
+
+        let idx: u64 = table.interfaces.len()
+        table.index.insert(iface.name.clone(), idx)
+        table.interfaces.push(InterfaceSigTable {
+            name: iface.name.clone(),
+            version: iface.version,
+            requests: move reqs,
+            events: move evs,
+        })
+        ii += 1u64
+    }
+}
+
+/// Number of registered interfaces in the table.
+pub fn SignatureTable.interface_count(table: SignatureTable) -> u64 {
+    table.interfaces.len()
+}
+
+/// Total number of registered `(interface, request|event, opcode)` signature entries.
+pub fn SignatureTable.entry_count(table: SignatureTable) -> u64 {
+    table.total_entries
+}
+
+/// Lookup a request signature entry by `(interface_name, opcode)` in O(1).
+pub fn SignatureTable.lookup_request(
+    table: SignatureTable,
+    interface_name: str,
+    opcode: u16,
+) -> Option<view SignatureEntry> {
+    let .Some(idx) = table.index.get_cloned_str(interface_name) else { return .None }
+    table.interfaces[idx].requests.get_view(opcode.to_u64())
+}
+
+/// Lookup an event signature entry by `(interface_name, opcode)` in O(1).
+pub fn SignatureTable.lookup_event(
+    table: SignatureTable,
+    interface_name: str,
+    opcode: u16,
+) -> Option<view SignatureEntry> {
+    let .Some(idx) = table.index.get_cloned_str(interface_name) else { return .None }
+    table.interfaces[idx].events.get_view(opcode.to_u64())
+}
+
+/// Lookup either a request (`is_event == false`) or event (`is_event == true`) signature entry.
+pub fn SignatureTable.lookup(
+    table: SignatureTable,
+    interface_name: str,
+    is_event: bool,
+    opcode: u16,
+) -> Option<view SignatureEntry> {
+    if is_event {
+        table.lookup_event(interface_name, opcode)
+    } else {
+        table.lookup_request(interface_name, opcode)
+    }
+}
+
+/// Create a zero-allocation `ArgReader` for a framed `WireMessageView` by looking up
+/// `(interface_name, is_event, msg.header.opcode)` in `table`.
+pub fn SignatureTable.arg_reader_for(
+    table: SignatureTable,
+    interface_name: str,
+    is_event: bool,
+    msg: WireMessageView,
+) -> ArgReader fails { WaylandError } {
+    let .Some(entry) = table.lookup(interface_name, is_event, msg.header.opcode) else {
+        fail .UnknownOpcode { opcode: msg.header.opcode }
+    }
+    let sig_bytes: [u8] = entry.signature
+    ArgReader.with_options(msg.payload, sig_bytes, ArgReadOptions.with_endian(msg.endian))?
+}

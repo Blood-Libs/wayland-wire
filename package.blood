@@ -1,0 +1,12 @@
+/// Pure Blood zero-allocation Linux Wayland binary wire framing codec (`WireHeader`,
+/// `WireMessageIter`, `ArgReader`, `SigIter`, `SliceWireWriter`, `WireWriter`) and
+/// Wayland XML protocol specification parser, validator, canonical XML writer, and
+/// wire signature table generator (`wayland.xml`, `xdg-shell.xml`, and extensions).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "wayland_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

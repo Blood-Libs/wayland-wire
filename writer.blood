@@ -1,0 +1,330 @@
+/// Canonical Wayland XML protocol emitter (`write_protocol_xml`, `write_protocol_xml_into`)
+/// and human-readable wire signature table formatter (`format_signature_table`).
+///
+/// Emits well-formed, indented UTF-8 XML 1.0 protocol specifications that round-trip
+/// cleanly through `parse_protocol_xml`.
+namespace wayland_wire
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u32) {
+    let i: u32 = 0u32
+    while i < depth {
+        out.push_str("  ")
+        i += 1u32
+    }
+}
+
+/// Append XML-escaped text (escaping `&`, `<`, `>`).
+priv fn push_xml_text(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let hit: u64 = std.bytes.find_byte3(bs, pos, n, 0x26u8, 0x3Cu8, 0x3Eu8)
+        if hit > pos {
+            out.push_bytes(bs[pos..hit])
+        }
+        if hit >= n {
+            break
+        }
+        let b: u8 = bs[hit]
+        if b == 0x26u8 {
+            out.push_str("&amp;")
+        } else if b == 0x3Cu8 {
+            out.push_str("&lt;")
+        } else {
+            out.push_str("&gt;")
+        }
+        pos = hit + 1u64
+    }
+}
+
+/// Append XML-escaped double-quoted attribute value (`&`, `<`, `>`, `"`, `\n`, `\r`, `\t`).
+priv fn push_xml_attr_value(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 0x26u8 {
+            out.push_str("&amp;")
+        } else if b == 0x3Cu8 {
+            out.push_str("&lt;")
+        } else if b == 0x3Eu8 {
+            out.push_str("&gt;")
+        } else if b == 0x22u8 {
+            out.push_str("&quot;")
+        } else if b == 0x0Au8 {
+            out.push_str("&#10;")
+        } else if b == 0x0Du8 {
+            out.push_str("&#13;")
+        } else if b == 0x09u8 {
+            out.push_str("&#9;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_attr(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_byte(0x20u8)
+    out.push_str(key)
+    out.push_str("=\"")
+    push_xml_attr_value(mut out, value)
+    out.push_byte(0x22u8)
+}
+
+priv fn push_attr_u32(mut out: std.bytes.Bytes, key: str, value: u32) {
+    out.push_byte(0x20u8)
+    out.push_str(key)
+    out.push_str("=\"")
+    out.push_u64(value.to_u64())
+    out.push_byte(0x22u8)
+}
+
+priv fn push_attr_hex_u32(mut out: std.bytes.Bytes, key: str, value: u32) {
+    out.push_byte(0x20u8)
+    out.push_str(key)
+    out.push_str("=\"0x")
+    let hex: [u8; 16] = [
+        0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+        0x38u8, 0x39u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8,
+    ]
+    if value == 0u32 {
+        out.push_byte(0x30u8)
+    } else {
+        let started: bool = false
+        let shift: u32 = 28u32
+        loop {
+            let nib: u64 = ((value >> shift) & 0xFu32).to_u64()
+            if nib != 0u64 || started {
+                started = true
+                out.push_byte(hex[nib])
+            }
+            if shift == 0u32 {
+                break
+            }
+            shift -= 4u32
+        }
+    }
+    out.push_byte(0x22u8)
+}
+
+priv fn write_description(mut out: std.bytes.Bytes, desc: Description, depth: u32) {
+    push_indent(mut out, depth)
+    out.push_str("<description")
+    if desc.summary is .Some(sum) {
+        push_attr(mut out, "summary", sum)
+    }
+    match desc.body {
+        .None => out.push_str("/>\n"),
+        .Some(body) => {
+            out.push_str(">\n")
+            push_indent(mut out, depth + 1u32)
+            push_xml_text(mut out, body)
+            out.push_byte(0x0Au8)
+            push_indent(mut out, depth)
+            out.push_str("</description>\n")
+        }
+    }
+}
+
+priv fn write_arg(mut out: std.bytes.Bytes, arg: ArgSpec, depth: u32) {
+    push_indent(mut out, depth)
+    out.push_str("<arg")
+    push_attr(mut out, "name", arg.name)
+    push_attr(mut out, "type", arg.arg_type.as_xml_name())
+    if arg.interface is .Some(iface) {
+        push_attr(mut out, "interface", iface)
+    }
+    if arg.allow_null {
+        push_attr(mut out, "allow-null", "true")
+    }
+    if arg.enum_ref is .Some(eref) {
+        push_attr(mut out, "enum", eref.format())
+    }
+    if arg.summary is .Some(sum) {
+        push_attr(mut out, "summary", sum)
+    }
+    match arg.description {
+        .None => out.push_str("/>\n"),
+        .Some(desc) => {
+            out.push_str(">\n")
+            write_description(mut out, desc, depth + 1u32)
+            push_indent(mut out, depth)
+            out.push_str("</arg>\n")
+        }
+    }
+}
+
+priv fn write_message(mut out: std.bytes.Bytes, tag: str, msg: MessageSpec, depth: u32) {
+    push_indent(mut out, depth)
+    out.push_byte(0x3Cu8)
+    out.push_str(tag)
+    push_attr(mut out, "name", msg.name)
+    if msg.is_destructor {
+        push_attr(mut out, "type", "destructor")
+    }
+    if msg.since > 1u32 {
+        push_attr_u32(mut out, "since", msg.since)
+    }
+    if msg.deprecated_since is .Some(ds) {
+        push_attr_u32(mut out, "deprecated-since", ds)
+    }
+    out.push_str(">\n")
+    if msg.description is .Some(desc) {
+        write_description(mut out, desc, depth + 1u32)
+    }
+    let i: u64 = 0u64
+    while i < msg.args.len() {
+        write_arg(mut out, msg.args[i], depth + 1u32)
+        i += 1u64
+    }
+    push_indent(mut out, depth)
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_str(">\n")
+}
+
+priv fn write_enum(mut out: std.bytes.Bytes, en: EnumSpec, depth: u32) {
+    push_indent(mut out, depth)
+    out.push_str("<enum")
+    push_attr(mut out, "name", en.name)
+    if en.bitfield {
+        push_attr(mut out, "bitfield", "true")
+    }
+    if en.since > 1u32 {
+        push_attr_u32(mut out, "since", en.since)
+    }
+    out.push_str(">\n")
+    if en.description is .Some(desc) {
+        write_description(mut out, desc, depth + 1u32)
+    }
+    let i: u64 = 0u64
+    while i < en.entries.len() {
+        let ent: view EnumEntry = en.entries[i]
+        push_indent(mut out, depth + 1u32)
+        out.push_str("<entry")
+        push_attr(mut out, "name", ent.name)
+        if ent.value_is_hex {
+            push_attr_hex_u32(mut out, "value", ent.value)
+        } else {
+            push_attr_u32(mut out, "value", ent.value)
+        }
+        if ent.since > 1u32 {
+            push_attr_u32(mut out, "since", ent.since)
+        }
+        if ent.deprecated_since is .Some(ds) {
+            push_attr_u32(mut out, "deprecated-since", ds)
+        }
+        if ent.summary is .Some(sum) {
+            push_attr(mut out, "summary", sum)
+        }
+        match ent.description {
+            .None => out.push_str("/>\n"),
+            .Some(desc) => {
+                out.push_str(">\n")
+                write_description(mut out, desc, depth + 2u32)
+                push_indent(mut out, depth + 1u32)
+                out.push_str("</entry>\n")
+            }
+        }
+        i += 1u64
+    }
+    push_indent(mut out, depth)
+    out.push_str("</enum>\n")
+}
+
+/// Append the canonical XML 1.0 serialization of `proto` into `out`.
+pub fn write_protocol_xml_into(proto: Protocol, mut out: std.bytes.Bytes) {
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<protocol")
+    push_attr(mut out, "name", proto.name)
+    out.push_str(">\n")
+    if proto.copyright is .Some(copy_text) {
+        out.push_str("  <copyright>\n    ")
+        push_xml_text(mut out, copy_text)
+        out.push_str("\n  </copyright>\n")
+    }
+    if proto.description is .Some(desc) {
+        write_description(mut out, desc, 1u32)
+    }
+    let ii: u64 = 0u64
+    while ii < proto.interfaces.len() {
+        let iface: view InterfaceSpec = proto.interfaces[ii]
+        out.push_str("  <interface")
+        push_attr(mut out, "name", iface.name)
+        push_attr_u32(mut out, "version", iface.version)
+        out.push_str(">\n")
+        if iface.description is .Some(desc) {
+            write_description(mut out, desc, 2u32)
+        }
+        let ri: u64 = 0u64
+        while ri < iface.requests.len() {
+            write_message(mut out, "request", iface.requests[ri], 2u32)
+            ri += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < iface.events.len() {
+            write_message(mut out, "event", iface.events[ei], 2u32)
+            ei += 1u64
+        }
+        let eni: u64 = 0u64
+        while eni < iface.enums.len() {
+            write_enum(mut out, iface.enums[eni], 2u32)
+            eni += 1u64
+        }
+        out.push_str("  </interface>\n")
+        ii += 1u64
+    }
+    out.push_str("</protocol>\n")
+}
+
+/// Serialize a `Protocol` into a canonical UTF-8 XML 1.0 `str`.
+pub fn write_protocol_xml(proto: Protocol) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    write_protocol_xml_into(proto, mut out)
+    out.into_str() ?? ""
+}
+
+/// Format a deterministic summary table of every `(interface, req|evt, opcode, name, signature)`
+/// in `table`, useful for debugging, golden snapshots, and codegen inspection.
+pub fn format_signature_table(table: SignatureTable) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let ii: u64 = 0u64
+    while ii < table.interfaces.len() {
+        let iface: view InterfaceSigTable = table.interfaces[ii]
+        let ri: u64 = 0u64
+        while ri < iface.requests.len() {
+            let e: view SignatureEntry = iface.requests[ri]
+            out.push_str(iface.name)
+            out.push_str(" req#")
+            out.push_u64(e.opcode.to_u64())
+            out.push_byte(0x20u8)
+            out.push_str(e.message_name)
+            out.push_str(" (")
+            out.push_str(e.signature)
+            out.push_str(")")
+            if e.is_destructor {
+                out.push_str(" [destructor]")
+            }
+            out.push_byte(0x0Au8)
+            ri += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < iface.events.len() {
+            let e: view SignatureEntry = iface.events[ei]
+            out.push_str(iface.name)
+            out.push_str(" evt#")
+            out.push_u64(e.opcode.to_u64())
+            out.push_byte(0x20u8)
+            out.push_str(e.message_name)
+            out.push_str(" (")
+            out.push_str(e.signature)
+            out.push_str(")\n")
+            ei += 1u64
+        }
+        ii += 1u64
+    }
+    out.into_str() ?? ""
+}

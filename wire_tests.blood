@@ -1,0 +1,498 @@
+/// Unit tests for the Wayland binary wire framing codec (`wire.blood`):
+/// 8-byte headers, all 8 wire argument types, 24.8 signed fixed-point math,
+/// untyped `new_id`, null strings/objects, 0..3B padding, Big/Little endianness,
+/// `WireMessageIter`, `SigIter`, `ArgReader`, `SliceWireWriter`, `WireWriter`,
+/// and malformed/corrupt/overflow rejection (zero traps).
+namespace wayland_wire
+
+// ---------------------------------------------------------------------------
+// 1. Upstream wayland-backend Parity Cycle (`into_from_raw_cycle`)
+// ---------------------------------------------------------------------------
+
+test "wire_wayland_backend_parity_cycle_all_types" {
+    // Mirrors smithay/wayland-rs wayland-backend/src/rs/wire.rs::tests::into_from_raw_cycle
+    let w: WireWriter = WireWriter.new()
+    w.begin_message(42u32, 7u16)?
+    w.write_uint(3u32)?
+    w.write_fixed(-89i32)?
+    w.write_str(.Some("I like trains!"))?
+    w.write_array([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8])?
+    w.write_object(88u32)?
+    w.write_new_id(56u32)?
+    w.write_int(-25i32)?
+    let msg_size: u16 = w.finish_message()?
+    let raw: Vec<u8> = w.finish()?
+
+    // 8 hdr + 4(u) + 4(f) + 4+16("I like trains!\0"+pad1) + 4+12(9B+pad3) + 4(o) + 4(n) + 4(i) = 64B
+    assert msg_size == 64u16
+    assert raw.len() == 64u64
+
+    let mit: WireMessageIter = WireMessageIter.new(raw.view_of())
+    let .Some(msg) = mit.next()? else { assert false }
+    assert msg.header.object_id == 42u32
+    assert msg.header.opcode == 7u16
+    assert msg.header.size == 64u16
+    assert msg.header.payload_len() == 56u64
+
+    let opts: ArgReadOptions = ArgReadOptions {
+        endian: .Little,
+        available_fds: .Some(0u32),
+        strict_padding: true,
+        validate_utf8: true,
+    }
+    let ar: ArgReader = ArgReader.with_options(msg.payload, "ufsaoni", opts)?
+    let .Some(a0) = ar.next()? else { assert false }
+    assert match a0 { .Uint(v) => v == 3u32, _ => false }
+
+    let .Some(a1) = ar.next()? else { assert false }
+    assert match a1 { .Fixed(v) => v == -89i32, _ => false }
+
+    let .Some(a2) = ar.next()? else { assert false }
+    assert match a2 { .Str(.Some(bs)) => bytes_eq(bs, "I like trains!"), _ => false }
+
+    let .Some(a3) = ar.next()? else { assert false }
+    assert match a3 {
+        .Array(arr) => bytes_eq(arr, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]),
+        _ => false,
+    }
+
+    let .Some(a4) = ar.next()? else { assert false }
+    assert match a4 { .Object(o) => o == 88u32, _ => false }
+
+    let .Some(a5) = ar.next()? else { assert false }
+    assert match a5 { .NewId(n) => n == 56u32, _ => false }
+
+    let .Some(a6) = ar.next()? else { assert false }
+    assert match a6 { .Int(i) => i == -25i32, _ => false }
+
+    assert ar.next()? is .None
+    ar.finish()?
+    assert mit.next()? is .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. Signed 24.8 Fixed-Point Exact Conversions (`WlFixed`)
+// ---------------------------------------------------------------------------
+
+test "wire_fixed_24_8_conversions_positive_negative_edge" {
+    // Exact binary fractions (1/256 increments)
+    assert fixed_to_f64(0i32) == 0.0
+    assert fixed_to_f64(256i32) == 1.0
+    assert fixed_to_f64(-256i32) == -1.0
+    assert fixed_to_f64(384i32) == 1.5
+    assert fixed_to_f64(-384i32) == -1.5
+    assert fixed_to_f64(-89i32) == -0.34765625
+    assert fixed_to_f64(1i32) == 0.00390625
+    assert fixed_to_f64(-1i32) == -0.00390625
+
+    // Reverse conversions
+    assert f64_to_fixed(0.0) == 0i32
+    assert f64_to_fixed(1.0) == 256i32
+    assert f64_to_fixed(-1.0) == -256i32
+    assert f64_to_fixed(1.5) == 384i32
+    assert f64_to_fixed(-1.5) == -384i32
+    assert f64_to_fixed(-0.34765625) == -89i32
+    assert f64_to_fixed(123.25) == 31552i32
+    assert f64_to_fixed(-123.25) == -31552i32
+
+    // Exact roundtrip at extreme i32 boundaries
+    assert f64_to_fixed(fixed_to_f64(std.i32.MAX)) == std.i32.MAX
+    assert f64_to_fixed(fixed_to_f64(std.i32.MIN)) == std.i32.MIN
+
+    // Safe saturation on huge floats & NaN (0 traps)
+    assert f64_to_fixed(1.0e18) == std.i32.MAX
+    assert f64_to_fixed(-1.0e18) == std.i32.MIN
+    let nan: f64 = 0.0 / 0.0
+    assert f64_to_fixed(nan) == 0i32
+
+    // Integer helpers matching wl_fixed_to_int / wl_fixed_from_int
+    assert fixed_to_int(384i32) == 1i32
+    assert fixed_to_int(-384i32) == -1i32
+    assert fixed_to_int(-128i32) == 0i32
+    assert fixed_from_int(100i32) == 25600i32
+    assert fixed_from_int(-100i32) == -25600i32
+    assert fixed_from_int_checked(WIRE_FIXED_MAX_INT)? == WIRE_FIXED_MAX_INT * 256i32
+    assert fixed_from_int_checked(WIRE_FIXED_MIN_INT)? == std.i32.MIN
+
+    let overflow_hi: bool = match try fixed_from_int_checked(WIRE_FIXED_MAX_INT + 1i32) {
+        .Err(.IntegerOverflow) => true,
+        _ => false,
+    }
+    assert overflow_hi
+
+    let fx: WlFixed = WlFixed.from_f64(-42.75)
+    assert fx.raw == -10944i32
+    assert fx.to_f64() == -42.75
+    assert fx.to_int() == -42i32
+}
+
+// ---------------------------------------------------------------------------
+// 3. String & Array Padding (0, 1, 2, 3 Bytes) + Null Strings / Objects
+// ---------------------------------------------------------------------------
+
+test "wire_string_and_array_padding_0_to_3_and_nulls" {
+    let w: WireWriter = WireWriter.new()
+    w.begin_message(10u32, 2u16)?
+    // String lengths (including NUL):
+    // None -> len=0 (0 data bytes)
+    // ""   -> len=1 (1B NUL + 3B pad = 4B)
+    // "a"  -> len=2 (2B + 2B pad = 4B)
+    // "ab" -> len=3 (3B + 1B pad = 4B)
+    // "abc"-> len=4 (4B + 0B pad = 4B)
+    // "abcd"-> len=5 (5B + 3B pad = 8B)
+    w.write_str(.None)?
+    w.write_str(.Some(""))?
+    w.write_str(.Some("a"))?
+    w.write_str(.Some("ab"))?
+    w.write_str(.Some("abc"))?
+    w.write_str(.Some("abcd"))?
+    w.write_object(0u32)?
+    w.write_object(99u32)?
+    // Array lengths: 0, 1, 2, 3, 4
+    w.write_array([])?
+    w.write_array([0xAAu8])?
+    w.write_array([0x11u8, 0x22u8])?
+    w.write_array([0x11u8, 0x22u8, 0x33u8])?
+    w.write_array([0x11u8, 0x22u8, 0x33u8, 0x44u8])?
+    let _ = w.finish_message()?
+    let raw: Vec<u8> = w.finish()?
+
+    let mit: WireMessageIter = WireMessageIter.new(raw.view_of())
+    let .Some(msg) = mit.next()? else { assert false }
+    let opts: ArgReadOptions = ArgReadOptions {
+        endian: .Little,
+        available_fds: .None,
+        strict_padding: true,
+        validate_utf8: true,
+    }
+    let ar: ArgReader = ArgReader.with_options(msg.payload, "?ssssss?ooaaaaa", opts)?
+
+    assert match ar.next()? { .Some(.Str(.None)) => true, _ => false }
+    assert match ar.next()? { .Some(.Str(.Some(s))) => s.len() == 0u64, _ => false }
+    assert match ar.next()? { .Some(.Str(.Some(s))) => bytes_eq(s, "a"), _ => false }
+    assert match ar.next()? { .Some(.Str(.Some(s))) => bytes_eq(s, "ab"), _ => false }
+    assert match ar.next()? { .Some(.Str(.Some(s))) => bytes_eq(s, "abc"), _ => false }
+    assert match ar.next()? { .Some(.Str(.Some(s))) => bytes_eq(s, "abcd"), _ => false }
+    assert match ar.next()? { .Some(.Object(0u32)) => true, _ => false }
+    assert match ar.next()? { .Some(.Object(99u32)) => true, _ => false }
+    assert match ar.next()? { .Some(.Array(a)) => a.len() == 0u64, _ => false }
+    assert match ar.next()? { .Some(.Array(a)) => bytes_eq(a, [0xAAu8]), _ => false }
+    assert match ar.next()? { .Some(.Array(a)) => bytes_eq(a, [0x11u8, 0x22u8]), _ => false }
+    assert match ar.next()? { .Some(.Array(a)) => bytes_eq(a, [0x11u8, 0x22u8, 0x33u8]), _ => false }
+    assert match ar.next()? { .Some(.Array(a)) => bytes_eq(a, [0x11u8, 0x22u8, 0x33u8, 0x44u8]), _ => false }
+    assert ar.next()? is .None
+    ar.finish()?
+}
+
+// ---------------------------------------------------------------------------
+// 4. Untyped NewId (`wl_registry.bind`), Both `"usun"` and `"uN"`
+// ---------------------------------------------------------------------------
+
+test "wire_untyped_new_id_usun_and_uN_forms" {
+    let w: WireWriter = WireWriter.new()
+    // wl_registry@2.bind(name=1, interface="wl_compositor", version=6, id=3)
+    w.begin_message(2u32, 0u16)?
+    w.write_uint(1u32)?
+    w.write_untyped_new_id("wl_compositor", 6u32, 3u32)?
+    let _ = w.finish_message()?
+    let raw: Vec<u8> = w.finish()?
+
+    let mit: WireMessageIter = WireMessageIter.new(raw.view_of())
+    let .Some(msg) = mit.next()? else { assert false }
+
+    // Form A: standard libwayland signature "usun"
+    let ar1: ArgReader = msg.arg_reader_str("usun")?
+    assert match ar1.next()? { .Some(.Uint(1u32)) => true, _ => false }
+    assert match ar1.next()? { .Some(.Str(.Some(s))) => bytes_eq(s, "wl_compositor"), _ => false }
+    assert match ar1.next()? { .Some(.Uint(6u32)) => true, _ => false }
+    assert match ar1.next()? { .Some(.NewId(3u32)) => true, _ => false }
+    ar1.finish()?
+
+    // Form B: packed untyped new_id signature "uN"
+    let ar2: ArgReader = msg.arg_reader_str("uN")?
+    assert match ar2.next()? { .Some(.Uint(1u32)) => true, _ => false }
+    assert match ar2.next()? {
+        .Some(.UntypedNewId(u)) => bytes_eq(u.interface_name, "wl_compositor")
+            && u.version == 6u32
+            && u.id == 3u32,
+        _ => false,
+    }
+    ar2.finish()?
+}
+
+// ---------------------------------------------------------------------------
+// 5. File Descriptor Queue Indexing & MissingFd Enforcement
+// ---------------------------------------------------------------------------
+
+test "wire_fd_queue_and_missing_fd" {
+    let w: WireWriter = WireWriter.new()
+    // wl_shm@4.create_pool(id=5, fd=fd#0, size=4096) + second fd test
+    w.begin_message(4u32, 0u16)?
+    w.write_new_id(5u32)?
+    let fd0: u32 = w.write_fd()?
+    w.write_int(4096i32)?
+    let fd1: u32 = w.write_fd()?
+    let sz: u16 = w.finish_message()?
+    assert fd0 == 0u32
+    assert fd1 == 1u32
+    assert w.fd_count() == 2u32
+    // FDs consume 0 wire bytes: 8 hdr + 4(n) + 4(i) = 16B
+    assert sz == 16u16
+    assert signature_fd_count("nhih")? == 2u32
+
+    let raw: Vec<u8> = w.finish()?
+    let mit: WireMessageIter = WireMessageIter.new(raw.view_of())
+    let .Some(msg) = mit.next()? else { assert false }
+
+    // Enough FDs (2) succeeds
+    let ar_ok: ArgReader = msg.arg_reader_with_fds("nhih", 2u32)?
+    assert match ar_ok.next()? { .Some(.NewId(5u32)) => true, _ => false }
+    assert match ar_ok.next()? { .Some(.Fd(0u32)) => true, _ => false }
+    assert match ar_ok.next()? { .Some(.Int(4096i32)) => true, _ => false }
+    assert match ar_ok.next()? { .Some(.Fd(1u32)) => true, _ => false }
+    assert ar_ok.fds_consumed() == 2u32
+    ar_ok.finish()?
+
+    // Too few FDs (1) fails with MissingFd { fd_index: 1, available: 1 }
+    let ar_bad: ArgReader = msg.arg_reader_with_fds("nhih", 1u32)?
+    let _ = ar_bad.next()?
+    let _ = ar_bad.next()?
+    let _ = ar_bad.next()?
+    let got_missing: bool = match try ar_bad.next() {
+        .Err(.MissingFd { fd_index, available }) => fd_index == 1u32 && available == 1u32,
+        _ => false,
+    }
+    assert got_missing
+}
+
+// ---------------------------------------------------------------------------
+// 6. Multi-Message Realistic Wayland Session Stream & `SliceWireWriter`
+// ---------------------------------------------------------------------------
+
+test "wire_multi_message_slice_writer_and_stream_iter" {
+    let buf: Vec<u8> = Vec.filled<u8>(512u64, 0xCCu8)
+    let dst: [u8] = buf.slice_mut(0u64, 512u64)
+    let sw: SliceWireWriter = SliceWireWriter.new()
+
+    // Msg 0: wl_display@1.get_registry(id=2) -> sig "n"
+    sw.begin_message(mut dst, WIRE_DISPLAY_ID, 1u16)?
+    sw.write_new_id(mut dst, 2u32)?
+    let _ = sw.finish_message(mut dst)?
+
+    // Msg 1: wl_display@1.sync(callback=3) -> sig "n"
+    sw.begin_message(mut dst, WIRE_DISPLAY_ID, 0u16)?
+    sw.write_new_id(mut dst, 3u32)?
+    let _ = sw.finish_message(mut dst)?
+
+    // Msg 2: wl_surface@7.attach(buffer=null, x=10, y=-20) -> sig "?oii"
+    sw.begin_message(mut dst, 7u32, 1u16)?
+    sw.write_object(mut dst, 0u32)?
+    sw.write_int(mut dst, 10i32)?
+    sw.write_int(mut dst, -20i32)?
+    let _ = sw.finish_message(mut dst)?
+
+    // Msg 3: wl_surface@7.commit() -> sig "" (header-only 8B)
+    sw.begin_message(mut dst, 7u32, 6u16)?
+    let sz3: u16 = sw.finish_message(mut dst)?
+    assert sz3 == 8u16
+
+    // Msg 4: server object ID (>= 0xFF000000) wl_data_offer.offer("text/plain;charset=utf-8")
+    sw.begin_message(mut dst, 0xFF00_0001u32, 0u16)?
+    sw.write_str(mut dst, .Some("text/plain;charset=utf-8"))?
+    let _ = sw.finish_message(mut dst)?
+
+    let used: u64 = sw.bytes_written()
+    let stream: [u8] = buf.view_of()[0u64..used]
+    assert validate_wire_stream(stream)? == 5u64
+
+    let mit: WireMessageIter = WireMessageIter.new(stream)
+    let .Some(m0) = mit.next()? else { assert false }
+    assert m0.header.object_id == 1u32 && m0.header.opcode == 1u16 && !m0.header.is_server_object()
+    let r0: ArgReader = m0.raw_reader()
+    assert r0.read_new_id()? == 2u32
+
+    let .Some(m1) = mit.next()? else { assert false }
+    assert m1.header.object_id == 1u32 && m1.header.opcode == 0u16
+
+    let .Some(m2) = mit.next()? else { assert false }
+    let r2: ArgReader = m2.arg_reader_str("?oii")?
+    assert match r2.next()? { .Some(.Object(0u32)) => true, _ => false }
+    assert match r2.next()? { .Some(.Int(10i32)) => true, _ => false }
+    assert match r2.next()? { .Some(.Int(-20i32)) => true, _ => false }
+    r2.finish()?
+
+    let .Some(m3) = mit.next()? else { assert false }
+    assert m3.payload.len() == 0u64
+    let r3: ArgReader = m3.arg_reader_str("")?
+    assert r3.next()? is .None
+    r3.finish()?
+
+    let .Some(m4) = mit.next()? else { assert false }
+    assert m4.header.is_server_object()
+    let r4: ArgReader = m4.arg_reader_str("s")?
+    assert match r4.next()? {
+        .Some(.Str(.Some(mime))) => bytes_eq(mime, "text/plain;charset=utf-8"),
+        _ => false,
+    }
+    r4.finish()?
+    assert mit.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Big-Endian Wire Framing & Argument Codec
+// ---------------------------------------------------------------------------
+
+test "wire_big_endian_roundtrip" {
+    let w: WireWriter = WireWriter.with_endian(.Big)
+    w.begin_message(0x0102_0304u32, 0x0015u16)?
+    w.write_int(-123456i32)?
+    w.write_fixed_f64(3.75)?
+    w.write_str(.Some("wayland-be"))?
+    w.write_array([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x42u8])?
+    let _ = w.finish_message()?
+    let raw: Vec<u8> = w.finish()?
+
+    // Check big-endian header bytes directly
+    assert raw[0u64] == 0x01u8 && raw[1u64] == 0x02u8 && raw[2u64] == 0x03u8 && raw[3u64] == 0x04u8
+    assert raw[6u64] == 0x00u8 && raw[7u64] == 0x15u8
+
+    assert validate_wire_stream_with_endian(raw.view_of(), .Big)? == 1u64
+    let mit: WireMessageIter = WireMessageIter.with_endian(raw.view_of(), .Big)
+    let .Some(msg) = mit.next()? else { assert false }
+    assert msg.header.object_id == 0x0102_0304u32
+    assert msg.header.opcode == 0x0015u16
+
+    let ar: ArgReader = msg.arg_reader_str("ifsa")?
+    assert match ar.next()? { .Some(.Int(-123456i32)) => true, _ => false }
+    assert match ar.next()? { .Some(.Fixed(f)) => fixed_to_f64(f) == 3.75, _ => false }
+    assert match ar.next()? { .Some(.Str(.Some(s))) => bytes_eq(s, "wayland-be"), _ => false }
+    assert match ar.next()? {
+        .Some(.Array(a)) => bytes_eq(a, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x42u8]),
+        _ => false,
+    }
+    ar.finish()?
+}
+
+// ---------------------------------------------------------------------------
+// 8. Signature Parser (`SigIter`) with `since` Prefixes & Error Rejection
+// ---------------------------------------------------------------------------
+
+test "wire_sig_iter_since_prefixes_and_invalid_signatures" {
+    let it: SigIter = SigIter.from_str("2?o?suifahN")?
+    assert it.since() == 2u32
+    assert it.next()? == .Some(.Object { allow_null: true })
+    assert it.next()? == .Some(.Str { allow_null: true })
+    assert it.next()? == .Some(.Uint)
+    assert it.next()? == .Some(.Int)
+    assert it.next()? == .Some(.Fixed)
+    assert it.next()? == .Some(.Array)
+    assert it.next()? == .Some(.Fd)
+    assert it.next()? == .Some(.UntypedNewId)
+    assert it.next()? is .None
+    assert it.is_done()
+
+    let it12: SigIter = SigIter.from_str("12u")?
+    assert it12.since() == 12u32
+    assert it12.next()? == .Some(.Uint)
+
+    // Invalid: '?' before non-nullable types or at end
+    let bad_q_i: SigIter = SigIter.from_str("?i")?
+    assert match try bad_q_i.next() { .Err(.InvalidNullableArg { arg_kind: 0x69u8 }) => true, _ => false }
+
+    let bad_q_eof: SigIter = SigIter.from_str("u?")?
+    let _ = bad_q_eof.next()?
+    assert match try bad_q_eof.next() { .Err(.InvalidNullableArg { arg_kind: 0u8 }) => true, _ => false }
+
+    // Invalid: unknown char 'z'
+    let bad_char: SigIter = SigIter.from_str("uz")?
+    let _ = bad_char.next()?
+    assert match try bad_char.next() { .Err(.InvalidSignatureChar { byte: 0x7Au8, offset: 1u64 }) => true, _ => false }
+
+    // Invalid: version prefix 0
+    assert match try SigIter.from_str("0u") { .Err(.InvalidSignatureChar { .. }) => true, _ => false }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Corrupt / Malformed / Overflow Input Rejection (Zero Traps)
+// ---------------------------------------------------------------------------
+
+test "wire_rejects_corrupt_headers_strings_padding_and_trailing_bytes" {
+    // 1. Truncated header (< 8 bytes)
+    assert match try WireHeader.parse([1u8, 2u8, 3u8]) { .Err(.Truncated { needed: 8u64, available: 3u64 }) => true, _ => false }
+
+    // 2. Size < 8 (size=4)
+    let hdr_small: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8]
+    assert match try WireHeader.parse(hdr_small) { .Err(.InvalidMessageSize { size: 4u16 }) => true, _ => false }
+
+    // 3. Size not multiple of 4 (size=10)
+    let hdr_unaligned: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 0u8]
+    assert match try WireHeader.parse(hdr_unaligned) { .Err(.InvalidMessageSize { size: 10u16 }) => true, _ => false }
+
+    // 4. Declared message larger than buffer (size=16, only 12B available)
+    let msg_trunc: [u8; 12] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert match try validate_wire_stream(msg_trunc) {
+        .Err(.MessageTruncated { declared: 16u16, available: 12u64 }) => true,
+        _ => false,
+    }
+
+    // 5. String missing trailing NUL
+    let no_nul: [u8; 8] = [3u8, 0u8, 0u8, 0u8, 0x41u8, 0x42u8, 0x43u8, 0u8]
+    let ar1: ArgReader = ArgReader.from_str(no_nul, "s")?
+    assert match try ar1.next() { .Err(.StringMissingNul { len: 3u32 }) => true, _ => false }
+
+    // 6. String with embedded NUL
+    let emb_nul: [u8; 8] = [4u8, 0u8, 0u8, 0u8, 0x41u8, 0u8, 0x42u8, 0u8]
+    let ar2: ArgReader = ArgReader.from_str(emb_nul, "s")?
+    assert match try ar2.next() { .Err(.StringEmbeddedNul { index: 1u32 }) => true, _ => false }
+
+    // 7. String with invalid UTF-8
+    let bad_utf8: [u8; 8] = [3u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFEu8, 0u8, 0u8]
+    let ar3: ArgReader = ArgReader.from_str(bad_utf8, "s")?
+    assert match try ar3.next() { .Err(.StringInvalidUtf8) => true, _ => false }
+
+    // 8. Null string when allow-null is false
+    let null_str: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let ar4: ArgReader = ArgReader.from_str(null_str, "s")?
+    assert match try ar4.next() { .Err(.NullNotAllowed { arg_index: 0u32 }) => true, _ => false }
+
+    // 9. Null object when allow-null is false
+    let ar5: ArgReader = ArgReader.from_str(null_str, "o")?
+    assert match try ar5.next() { .Err(.NullNotAllowed { arg_index: 0u32 }) => true, _ => false }
+
+    // 10. Zero new_id rejected
+    let ar6: ArgReader = ArgReader.from_str(null_str, "n")?
+    assert match try ar6.next() { .Err(.NullNotAllowed { arg_index: 0u32 }) => true, _ => false }
+
+    // 11. Non-zero padding rejected in strict_padding mode
+    let dirty_pad: [u8; 8] = [2u8, 0u8, 0u8, 0u8, 0x41u8, 0u8, 0xFFu8, 0u8]
+    let strict_opts: ArgReadOptions = ArgReadOptions {
+        endian: .Little,
+        available_fds: .None,
+        strict_padding: true,
+        validate_utf8: true,
+    }
+    let ar7: ArgReader = ArgReader.with_options(dirty_pad, "s", strict_opts)?
+    assert match try ar7.next() { .Err(.NonZeroPadding { offset: 6u64 }) => true, _ => false }
+
+    // 12. Trailing bytes detected by finish()
+    let extra: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    let ar8: ArgReader = ArgReader.from_str(extra, "u")?
+    let _ = ar8.next()?
+    assert match try ar8.finish() { .Err(.TrailingMessageBytes { remaining: 4u64 }) => true, _ => false }
+
+    // 13. SliceWireWriter buffer too small and writer state errors
+    let tiny: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let sw: SliceWireWriter = SliceWireWriter.new()
+    assert match try sw.begin_message(mut tiny, 1u32, 0u16) {
+        .Err(.BufferTooSmall { needed: 8u64, available: 4u64 }) => true,
+        _ => false,
+    }
+    assert match try sw.write_uint(mut tiny, 1u32) {
+        .Err(.InvalidWriterState) => true,
+        _ => false,
+    }
+    assert match try sw.finish_message(mut tiny) {
+        .Err(.InvalidWriterState) => true,
+        _ => false,
+    }
+}

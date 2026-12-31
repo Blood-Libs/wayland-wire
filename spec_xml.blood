@@ -1,0 +1,1027 @@
+/// Fast zero-dependency Wayland XML protocol specification parser over `[u8]` / `str`
+/// (`wayland.xml`, `xdg-shell.xml`, `wayland-protocols` extensions).
+///
+/// Uses `std.bytes.find_byte` / `find_byte2` / `find_byte3` SIMD-backed byte scans
+/// to skip structural boundaries with minimal allocations (short identifiers and
+/// attribute values stay inline in Blood's 24-byte SSO `str`).
+///
+/// Supports:
+/// - Optional UTF-8 BOM, XML declarations (`<?xml ...?>`), `<!DOCTYPE ...>`,
+///   XML comments (`<!-- ... -->`), and `<![CDATA[ ... ]]>`
+/// - XML 1.0 attribute value normalization and entity/character references
+///   (`&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`, `&#NNN;`, `&#xHHH;`)
+/// - All Wayland protocol XML elements: `<protocol>`, `<copyright>`, `<description>`,
+///   `<interface>`, `<request>`, `<event>`, `<arg>`, `<enum>`, `<entry>`
+/// - Both self-closing (`<arg .../>`, `<entry .../>`, `<description .../>`) and
+///   element-with-body forms (`<entry ...><description>...</description></entry>`)
+namespace wayland_wire
+
+// ---------------------------------------------------------------------------
+// Low-Level XML Byte Scanner (`XmlCursor`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct XmlSpan {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy)
+priv struct XmlCursor {
+    pub src: [u8]
+    pub pos: u64
+}
+
+@inline(always)
+priv fn XmlCursor.new(src: [u8]) -> XmlCursor {
+    let start: u64 = if src.len() >= 3u64
+        && src[0u64] == 0xEFu8
+        && src[1u64] == 0xBBu8
+        && src[2u64] == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    XmlCursor { src, pos: start }
+}
+
+@inline(always)
+priv fn XmlCursor.is_eof(c: XmlCursor) -> bool {
+    c.pos >= c.src.len()
+}
+
+@inline(always)
+priv fn XmlCursor.skip_ws(mut c: XmlCursor) {
+    let n: u64 = c.src.len()
+    while c.pos < n && is_xml_ws(c.src[c.pos]) {
+        c.pos += 1u64
+    }
+}
+
+@inline(always)
+priv fn is_name_char(b: u8) -> bool {
+    (b >= 0x61u8 && b <= 0x7Au8)
+        || (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || b == 0x5Fu8 // '_'
+        || b == 0x2Du8 // '-'
+        || b == 0x3Au8 // ':'
+        || b == 0x2Eu8 // '.'
+}
+
+@inline
+priv fn XmlCursor.read_name(mut c: XmlCursor) -> XmlSpan fails { WaylandError } {
+    let start: u64 = c.pos
+    let n: u64 = c.src.len()
+    while c.pos < n && is_name_char(c.src[c.pos]) {
+        c.pos += 1u64
+    }
+    if c.pos == start {
+        fail .XmlMalformed { offset: start }
+    }
+    XmlSpan { start, end: c.pos }
+}
+
+/// Skip `<!-- ... -->` assuming cursor is right at `<!--`.
+priv fn XmlCursor.skip_comment(mut c: XmlCursor) fails { WaylandError } {
+    let open_off: u64 = c.pos
+    let n: u64 = c.src.len()
+    if n - c.pos < 7u64 {
+        fail .XmlUnexpectedEof { offset: open_off }
+    }
+    c.pos += 4u64
+    while c.pos + 2u64 < n {
+        let dash: u64 = std.bytes.find_byte(c.src, c.pos, n, 0x2Du8) // '-'
+        if dash + 2u64 >= n {
+            fail .XmlUnexpectedEof { offset: open_off }
+        }
+        if c.src[dash + 1u64] == 0x2Du8 && c.src[dash + 2u64] == 0x3Eu8 { // "-->"
+            c.pos = dash + 3u64
+            return
+        }
+        c.pos = dash + 1u64
+    }
+    fail .XmlUnexpectedEof { offset: open_off }
+}
+
+/// Skip `<? ... ?>` assuming cursor is right at `<?`.
+priv fn XmlCursor.skip_pi(mut c: XmlCursor) fails { WaylandError } {
+    let open_off: u64 = c.pos
+    let n: u64 = c.src.len()
+    c.pos += 2u64
+    while c.pos + 1u64 < n {
+        let q: u64 = std.bytes.find_byte(c.src, c.pos, n, 0x3Fu8) // '?'
+        if q + 1u64 >= n {
+            fail .XmlUnexpectedEof { offset: open_off }
+        }
+        if c.src[q + 1u64] == 0x3Eu8 { // "?>"
+            c.pos = q + 2u64
+            return
+        }
+        c.pos = q + 1u64
+    }
+    fail .XmlUnexpectedEof { offset: open_off }
+}
+
+/// Skip `<!DOCTYPE ...>` (including optional `[ ... ]` internal subset).
+priv fn XmlCursor.skip_doctype(mut c: XmlCursor) fails { WaylandError } {
+    let open_off: u64 = c.pos
+    let n: u64 = c.src.len()
+    c.pos += 2u64
+    let depth: u32 = 1u32
+    let in_bracket: bool = false
+    while c.pos < n && depth > 0u32 {
+        let b: u8 = c.src[c.pos]
+        if b == 0x22u8 || b == 0x27u8 {
+            let quote: u8 = b
+            c.pos += 1u64
+            let qend: u64 = std.bytes.find_byte(c.src, c.pos, n, quote)
+            if qend >= n {
+                fail .XmlUnexpectedEof { offset: open_off }
+            }
+            c.pos = qend + 1u64
+        } else if b == 0x5Bu8 { // '['
+            in_bracket = true
+            c.pos += 1u64
+        } else if b == 0x5Du8 { // ']'
+            in_bracket = false
+            c.pos += 1u64
+        } else if b == 0x3Cu8 && in_bracket { // '<'
+            depth += 1u32
+            c.pos += 1u64
+        } else if b == 0x3Eu8 { // '>'
+            depth -= 1u32
+            c.pos += 1u64
+        } else {
+            c.pos += 1u64
+        }
+    }
+    if depth != 0u32 {
+        fail .XmlUnexpectedEof { offset: open_off }
+    }
+}
+
+/// Read `<![CDATA[ ... ]]>` body slice assuming cursor is at `<![CDATA[`.
+priv fn XmlCursor.read_cdata(mut c: XmlCursor) -> XmlSpan fails { WaylandError } {
+    let open_off: u64 = c.pos
+    let n: u64 = c.src.len()
+    if n - c.pos < 12u64 {
+        fail .XmlUnexpectedEof { offset: open_off }
+    }
+    c.pos += 9u64 // skip "<![CDATA["
+    let body_start: u64 = c.pos
+    while c.pos + 2u64 < n {
+        let br: u64 = std.bytes.find_byte(c.src, c.pos, n, 0x5Du8) // ']'
+        if br + 2u64 >= n {
+            fail .XmlUnexpectedEof { offset: open_off }
+        }
+        if c.src[br + 1u64] == 0x5Du8 && c.src[br + 2u64] == 0x3Eu8 { // "]]>"
+            c.pos = br + 3u64
+            return XmlSpan { start: body_start, end: br }
+        }
+        c.pos = br + 1u64
+    }
+    fail .XmlUnexpectedEof { offset: open_off }
+}
+
+/// Skip whitespace, comments, PIs, and DOCTYPE declarations until next `<` element tag or EOF.
+priv fn XmlCursor.skip_misc(mut c: XmlCursor) fails { WaylandError } {
+    let n: u64 = c.src.len()
+    loop {
+        c.skip_ws()
+        if c.pos >= n {
+            return
+        }
+        if c.src[c.pos] != 0x3Cu8 { // '<'
+            fail .XmlMalformed { offset: c.pos }
+        }
+        if c.pos + 1u64 >= n {
+            fail .XmlUnexpectedEof { offset: c.pos }
+        }
+        let next_b: u8 = c.src[c.pos + 1u64]
+        if next_b == 0x3Fu8 { // "<?"
+            c.skip_pi()?
+        } else if next_b == 0x21u8 { // "<!"
+            if n - c.pos >= 4u64
+                && c.src[c.pos + 2u64] == 0x2Du8
+                && c.src[c.pos + 3u64] == 0x2Du8
+            {
+                c.skip_comment()?
+            } else {
+                c.skip_doctype()?
+            }
+        } else {
+            return
+        }
+    }
+}
+
+/// Expect and consume a closing tag `</expected_name>` (assuming cursor is at `</`).
+priv fn XmlCursor.expect_end_tag(mut c: XmlCursor, expected: [u8]) fails { WaylandError } {
+    let start_off: u64 = c.pos
+    let n: u64 = c.src.len()
+    if n - c.pos < 3u64 || c.src[c.pos] != 0x3Cu8 || c.src[c.pos + 1u64] != 0x2Fu8 {
+        fail .XmlMalformed { offset: start_off }
+    }
+    c.pos += 2u64
+    let name_sp: XmlSpan = c.read_name()?
+    c.skip_ws()
+    if c.pos >= n || c.src[c.pos] != 0x3Eu8 {
+        fail .XmlMalformed { offset: c.pos }
+    }
+    c.pos += 1u64
+    if !bytes_eq(c.src[name_sp.start..name_sp.end], expected) {
+        fail .XmlMismatchedClosingTag { offset: start_off }
+    }
+}
+
+/// Read one XML attribute `(name_span, raw_value_span)` inside an open tag,
+/// or return `(false, ..)` when reaching `>` or `/>`.
+@derive(Copy)
+priv enum TagAttrStep {
+    Attr { pub name: XmlSpan, pub value: XmlSpan, pub offset: u64 }
+    EndOpen
+    EndEmpty
+}
+
+@inline
+priv fn XmlCursor.next_attr(mut c: XmlCursor) -> TagAttrStep fails { WaylandError } {
+    c.skip_ws()
+    let n: u64 = c.src.len()
+    if c.pos >= n {
+        fail .XmlUnexpectedEof { offset: c.pos }
+    }
+    let b: u8 = c.src[c.pos]
+    if b == 0x3Eu8 { // '>'
+        c.pos += 1u64
+        return .EndOpen
+    }
+    if b == 0x2Fu8 { // "/>"
+        if c.pos + 1u64 >= n || c.src[c.pos + 1u64] != 0x3Eu8 {
+            fail .XmlMalformed { offset: c.pos }
+        }
+        c.pos += 2u64
+        return .EndEmpty
+    }
+    let attr_off: u64 = c.pos
+    let name: XmlSpan = c.read_name()?
+    c.skip_ws()
+    if c.pos >= n || c.src[c.pos] != 0x3Du8 { // '='
+        fail .XmlMalformed { offset: c.pos }
+    }
+    c.pos += 1u64
+    c.skip_ws()
+    if c.pos >= n {
+        fail .XmlUnexpectedEof { offset: c.pos }
+    }
+    let quote: u8 = c.src[c.pos]
+    if quote != 0x22u8 && quote != 0x27u8 { // '"' or '\''
+        fail .XmlMalformed { offset: c.pos }
+    }
+    c.pos += 1u64
+    let vstart: u64 = c.pos
+    let vend: u64 = std.bytes.find_byte(c.src, vstart, n, quote)
+    if vend >= n {
+        fail .XmlUnexpectedEof { offset: attr_off }
+    }
+    c.pos = vend + 1u64
+    .Attr {
+        name,
+        value: XmlSpan { start: vstart, end: vend },
+        offset: attr_off,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XML Entity & Attribute Value Decoding
+// ---------------------------------------------------------------------------
+
+priv fn decode_entity(ent: [u8], offset: u64, mut out: std.bytes.Bytes) fails { WaylandError } {
+    let n: u64 = ent.len()
+    if n == 0u64 {
+        fail .XmlInvalidEntity { offset }
+    }
+    if ent[0u64] == 0x23u8 { // '#'
+        if n < 2u64 {
+            fail .XmlInvalidEntity { offset }
+        }
+        let cp: u32 = if ent[1u64] == 0x78u8 || ent[1u64] == 0x58u8 {
+            parse_u32_hex_bytes(ent[2u64..n], offset) catch {
+                WaylandError.XmlInvalidInteger { .. } => fail .XmlInvalidEntity { offset },
+                _ => fail .XmlInvalidEntity { offset },
+            }
+        } else {
+            parse_u32_dec_bytes(ent[1u64..n], offset) catch {
+                WaylandError.XmlInvalidInteger { .. } => fail .XmlInvalidEntity { offset },
+                _ => fail .XmlInvalidEntity { offset },
+            }
+        }
+        if cp == 0u32 || cp > 0x10_FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+            fail .XmlInvalidEntity { offset }
+        }
+        let _ = out.push_scalar(cp)
+        return
+    }
+    if bytes_eq(ent, "lt") {
+        out.push_byte(0x3Cu8)
+    } else if bytes_eq(ent, "gt") {
+        out.push_byte(0x3Eu8)
+    } else if bytes_eq(ent, "amp") {
+        out.push_byte(0x26u8)
+    } else if bytes_eq(ent, "quot") {
+        out.push_byte(0x22u8)
+    } else if bytes_eq(ent, "apos") {
+        out.push_byte(0x27u8)
+    } else {
+        fail .XmlInvalidEntity { offset }
+    }
+}
+
+/// Append decoded XML text bytes (unescaping `&...;`) into `out`.
+priv fn append_unescaped_text(
+    raw: [u8],
+    base_offset: u64,
+    mut out: std.bytes.Bytes,
+) fails { WaylandError } {
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let amp: u64 = std.bytes.find_byte(raw, pos, n, 0x26u8) // '&'
+        if amp > pos {
+            out.push_bytes(raw[pos..amp])
+        }
+        if amp >= n {
+            break
+        }
+        let semi: u64 = std.bytes.find_byte(raw, amp + 1u64, n, 0x3Bu8) // ';'
+        if semi >= n {
+            fail .XmlInvalidEntity { offset: base_offset + amp }
+        }
+        decode_entity(raw[amp + 1u64..semi], base_offset + amp, mut out)?
+        pos = semi + 1u64
+    }
+}
+
+/// Decode an XML 1.0 attribute value into an owned `str` (normalizing `\r\n`, `\r`, `\n`, `\t`
+/// to `0x20` and expanding entities). Fast-paths clean slices without allocating an extra buffer.
+priv fn decode_attr_str(src: [u8], sp: XmlSpan) -> str fails { WaylandError } {
+    let raw: [u8] = src[sp.start..sp.end]
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    // Fast-path: check if '&', '\r', '\n', or '\t' is present
+    let special1: u64 = std.bytes.find_byte3(raw, 0u64, n, 0x26u8, 0x0Au8, 0x0Du8)
+    let special2: u64 = std.bytes.find_byte(raw, 0u64, n, 0x09u8)
+    if special1 >= n && special2 >= n {
+        return std.bytes.to_str(raw) catch {
+            std.Malformed { .. } => fail .XmlInvalidUtf8,
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 0x26u8 { // '&'
+            let semi: u64 = std.bytes.find_byte(raw, i + 1u64, n, 0x3Bu8)
+            if semi >= n {
+                fail .XmlInvalidEntity { offset: sp.start + i }
+            }
+            decode_entity(raw[i + 1u64..semi], sp.start + i, mut out)?
+            i = semi + 1u64
+        } else if b == 0x0Du8 { // '\r' or "\r\n" -> ' '
+            out.push_byte(0x20u8)
+            if i + 1u64 < n && raw[i + 1u64] == 0x0Au8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if b == 0x0Au8 || b == 0x09u8 { // '\n' or '\t' -> ' '
+            out.push_byte(0x20u8)
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str() catch {
+        std.Malformed { .. } => fail .XmlInvalidUtf8,
+    }
+}
+
+/// Parse an XML boolean attribute (`"true"` -> `true`, `"false"` -> `false`).
+priv fn parse_xml_bool(raw: [u8], offset: u64) -> bool fails { WaylandError } {
+    if bytes_eq(raw, "true") {
+        true
+    } else if bytes_eq(raw, "false") {
+        false
+    } else {
+        fail .XmlInvalidAttributeValue { offset }
+    }
+}
+
+/// Parse `<arg type="...">` into `SpecArgType`.
+priv fn parse_spec_arg_type(raw: [u8], offset: u64) -> SpecArgType fails { WaylandError } {
+    if bytes_eq(raw, "int") {
+        .Int
+    } else if bytes_eq(raw, "uint") {
+        .Uint
+    } else if bytes_eq(raw, "fixed") {
+        .Fixed
+    } else if bytes_eq(raw, "string") {
+        .String
+    } else if bytes_eq(raw, "object") {
+        .Object
+    } else if bytes_eq(raw, "new_id") {
+        .NewId
+    } else if bytes_eq(raw, "array") {
+        .Array
+    } else if bytes_eq(raw, "fd") {
+        .Fd
+    } else {
+        fail .XmlUnknownArgType { offset }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text Body Collector (`<description>` and `<copyright>`)
+// ---------------------------------------------------------------------------
+
+/// Read all text/CDATA content until `</tag_name>`, ignoring embedded comments,
+/// and return trimmed text (or `.None` if empty after trimming).
+priv fn read_text_body(mut c: XmlCursor, tag_name: [u8]) -> Option<str> fails { WaylandError } {
+    let n: u64 = c.src.len()
+    let has_complex: bool = false
+    let single_start: u64 = c.pos
+    let single_end: u64 = c.pos
+    let piece_count: u32 = 0u32
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    loop {
+        if c.pos >= n {
+            fail .XmlUnexpectedEof { offset: c.pos }
+        }
+        let lt: u64 = std.bytes.find_byte(c.src, c.pos, n, 0x3Cu8) // '<'
+        if lt >= n {
+            fail .XmlUnexpectedEof { offset: c.pos }
+        }
+        if lt > c.pos {
+            let chunk: [u8] = c.src[c.pos..lt]
+            let amp: u64 = std.bytes.find_byte(chunk, 0u64, chunk.len(), 0x26u8)
+            if !has_complex && piece_count == 0u32 && amp >= chunk.len() {
+                single_start = c.pos
+                single_end = lt
+                piece_count = 1u32
+            } else {
+                if !has_complex {
+                    if piece_count == 1u32 {
+                        buf.push_bytes(c.src[single_start..single_end])
+                    }
+                    has_complex = true
+                }
+                append_unescaped_text(chunk, c.pos, mut buf)?
+                piece_count += 1u32
+            }
+            c.pos = lt
+        }
+        if c.pos + 1u64 >= n {
+            fail .XmlUnexpectedEof { offset: c.pos }
+        }
+        let b1: u8 = c.src[c.pos + 1u64]
+        if b1 == 0x2Fu8 { // "</tag>"
+            c.expect_end_tag(tag_name)?
+            break
+        } else if b1 == 0x21u8 { // comment or CDATA
+            if n - c.pos >= 4u64
+                && c.src[c.pos + 2u64] == 0x2Du8
+                && c.src[c.pos + 3u64] == 0x2Du8
+            {
+                c.skip_comment()?
+            } else if n - c.pos >= 9u64
+                && bytes_eq(c.src[c.pos..c.pos + 9u64], "<![CDATA[")
+            {
+                let cd: XmlSpan = c.read_cdata()?
+                if !has_complex {
+                    if piece_count == 1u32 {
+                        buf.push_bytes(c.src[single_start..single_end])
+                    }
+                    has_complex = true
+                }
+                buf.push_bytes(c.src[cd.start..cd.end])
+                piece_count += 1u32
+            } else {
+                fail .XmlMalformed { offset: c.pos }
+            }
+        } else {
+            fail .XmlUnexpectedTag { offset: c.pos }
+        }
+    }
+
+    if !has_complex {
+        if piece_count == 0u32 {
+            return .None
+        }
+        let trimmed: [u8] = trim_xml_ws_bytes(c.src[single_start..single_end])
+        if trimmed.len() == 0u64 {
+            return .None
+        }
+        let s: str = std.bytes.to_str(trimmed) catch {
+            std.Malformed { .. } => fail .XmlInvalidUtf8,
+        }
+        return .Some(s)
+    }
+    let trimmed: [u8] = trim_xml_ws_bytes(buf.view_of())
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let s: str = std.bytes.to_str(trimmed) catch {
+        std.Malformed { .. } => fail .XmlInvalidUtf8,
+    }
+    .Some(s)
+}
+
+// ---------------------------------------------------------------------------
+// Wayland Protocol Element Parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_description_el(mut c: XmlCursor) -> Description fails { WaylandError } {
+    let summary: Option<str> = .None
+    let is_empty: bool = false
+    loop {
+        match c.next_attr()? {
+            .Attr { name, value, .. } => {
+                if bytes_eq(c.src[name.start..name.end], "summary") {
+                    summary = .Some(decode_attr_str(c.src, value)?)
+                }
+            }
+            .EndOpen => break,
+            .EndEmpty => {
+                is_empty = true
+                break
+            }
+        }
+    }
+    let body: Option<str> = if is_empty {
+        .None
+    } else {
+        read_text_body(mut c, "description")?
+    }
+    Description { summary, body }
+}
+
+priv fn parse_copyright_el(mut c: XmlCursor) -> Option<str> fails { WaylandError } {
+    let is_empty: bool = false
+    loop {
+        match c.next_attr()? {
+            .Attr { .. } => {}
+            .EndOpen => break,
+            .EndEmpty => {
+                is_empty = true
+                break
+            }
+        }
+    }
+    if is_empty {
+        return .None
+    }
+    read_text_body(mut c, "copyright")?
+}
+
+priv fn parse_arg_el(mut c: XmlCursor, tag_off: u64) -> ArgSpec fails { WaylandError } {
+    let name: Option<str> = .None
+    let arg_type: Option<SpecArgType> = .None
+    let interface: Option<str> = .None
+    let allow_null: bool = false
+    let enum_ref: Option<EnumRef> = .None
+    let summary: Option<str> = .None
+    let is_empty: bool = false
+
+    loop {
+        match c.next_attr()? {
+            .Attr { name: an, value: av, offset } => {
+                let k: [u8] = c.src[an.start..an.end]
+                if bytes_eq(k, "name") {
+                    name = .Some(decode_attr_str(c.src, av)?)
+                } else if bytes_eq(k, "type") {
+                    arg_type = .Some(parse_spec_arg_type(c.src[av.start..av.end], offset)?)
+                } else if bytes_eq(k, "interface") {
+                    interface = .Some(decode_attr_str(c.src, av)?)
+                } else if bytes_eq(k, "allow-null") {
+                    allow_null = parse_xml_bool(c.src[av.start..av.end], offset)?
+                } else if bytes_eq(k, "enum") {
+                    let es: str = decode_attr_str(c.src, av)?
+                    enum_ref = .Some(EnumRef.parse(es, offset)?)
+                } else if bytes_eq(k, "summary") {
+                    summary = .Some(decode_attr_str(c.src, av)?)
+                }
+            }
+            .EndOpen => break,
+            .EndEmpty => {
+                is_empty = true
+                break
+            }
+        }
+    }
+
+    let description: Option<Description> = .None
+    if !is_empty {
+        loop {
+            c.skip_misc()?
+            if c.is_eof() {
+                fail .XmlUnexpectedEof { offset: tag_off }
+            }
+            if c.pos + 1u64 < c.src.len() && c.src[c.pos + 1u64] == 0x2Fu8 {
+                c.expect_end_tag("arg")?
+                break
+            }
+            let child_off: u64 = c.pos
+            c.pos += 1u64 // skip '<'
+            let child_name: XmlSpan = c.read_name()?
+            if bytes_eq(c.src[child_name.start..child_name.end], "description") {
+                description = .Some(parse_description_el(mut c)?)
+            } else {
+                fail .XmlUnexpectedTag { offset: child_off }
+            }
+        }
+    }
+
+    let .Some(aname) = name else { fail .XmlMissingAttribute { offset: tag_off } }
+    let .Some(atype) = arg_type else { fail .XmlMissingAttribute { offset: tag_off } }
+    ArgSpec {
+        name: aname,
+        arg_type: atype,
+        interface,
+        allow_null,
+        enum_ref,
+        summary,
+        description,
+    }
+}
+
+priv fn parse_message_el(
+    mut c: XmlCursor,
+    tag_name: [u8],
+    tag_off: u64,
+) -> MessageSpec fails { WaylandError } {
+    let name: Option<str> = .None
+    let is_destructor: bool = false
+    let since: u32 = 1u32
+    let deprecated_since: Option<u32> = .None
+    let is_empty: bool = false
+
+    loop {
+        match c.next_attr()? {
+            .Attr { name: an, value: av, offset } => {
+                let k: [u8] = c.src[an.start..an.end]
+                if bytes_eq(k, "name") {
+                    name = .Some(decode_attr_str(c.src, av)?)
+                } else if bytes_eq(k, "type") {
+                    let v: [u8] = c.src[av.start..av.end]
+                    if bytes_eq(v, "destructor") {
+                        is_destructor = true
+                    } else {
+                        fail .XmlUnknownMessageType { offset }
+                    }
+                } else if bytes_eq(k, "since") {
+                    since = parse_u32_dec_bytes(c.src[av.start..av.end], offset)?
+                } else if bytes_eq(k, "deprecated-since") {
+                    deprecated_since = .Some(parse_u32_dec_bytes(c.src[av.start..av.end], offset)?)
+                }
+            }
+            .EndOpen => break,
+            .EndEmpty => {
+                is_empty = true
+                break
+            }
+        }
+    }
+
+    let description: Option<Description> = .None
+    let args: Vec<ArgSpec> = []
+
+    if !is_empty {
+        loop {
+            c.skip_misc()?
+            if c.is_eof() {
+                fail .XmlUnexpectedEof { offset: tag_off }
+            }
+            if c.pos + 1u64 < c.src.len() && c.src[c.pos + 1u64] == 0x2Fu8 {
+                c.expect_end_tag(tag_name)?
+                break
+            }
+            let child_off: u64 = c.pos
+            c.pos += 1u64 // skip '<'
+            let child_name: XmlSpan = c.read_name()?
+            let cn: [u8] = c.src[child_name.start..child_name.end]
+            if bytes_eq(cn, "description") {
+                description = .Some(parse_description_el(mut c)?)
+            } else if bytes_eq(cn, "arg") {
+                args.push(parse_arg_el(mut c, child_off)?)
+            } else {
+                fail .XmlUnexpectedTag { offset: child_off }
+            }
+        }
+    }
+
+    let .Some(mname) = name else { fail .XmlMissingAttribute { offset: tag_off } }
+    MessageSpec {
+        name: mname,
+        is_destructor,
+        since,
+        deprecated_since,
+        description,
+        args: move args,
+    }
+}
+
+priv fn parse_entry_el(mut c: XmlCursor, tag_off: u64) -> EnumEntry fails { WaylandError } {
+    let name: Option<str> = .None
+    let has_value: bool = false
+    let value: u32 = 0u32
+    let value_is_hex: bool = false
+    let since: u32 = 1u32
+    let deprecated_since: Option<u32> = .None
+    let summary: Option<str> = .None
+    let is_empty: bool = false
+
+    loop {
+        match c.next_attr()? {
+            .Attr { name: an, value: av, offset } => {
+                let k: [u8] = c.src[an.start..an.end]
+                if bytes_eq(k, "name") {
+                    name = .Some(decode_attr_str(c.src, av)?)
+                } else if bytes_eq(k, "value") {
+                    let parsed: (u32, bool) = parse_u32_dec_or_hex(c.src[av.start..av.end], offset)?
+                    value = parsed.0
+                    value_is_hex = parsed.1
+                    has_value = true
+                } else if bytes_eq(k, "since") {
+                    since = parse_u32_dec_bytes(c.src[av.start..av.end], offset)?
+                } else if bytes_eq(k, "deprecated-since") {
+                    deprecated_since = .Some(parse_u32_dec_bytes(c.src[av.start..av.end], offset)?)
+                } else if bytes_eq(k, "summary") {
+                    summary = .Some(decode_attr_str(c.src, av)?)
+                }
+            }
+            .EndOpen => break,
+            .EndEmpty => {
+                is_empty = true
+                break
+            }
+        }
+    }
+
+    let description: Option<Description> = .None
+    if !is_empty {
+        loop {
+            c.skip_misc()?
+            if c.is_eof() {
+                fail .XmlUnexpectedEof { offset: tag_off }
+            }
+            if c.pos + 1u64 < c.src.len() && c.src[c.pos + 1u64] == 0x2Fu8 {
+                c.expect_end_tag("entry")?
+                break
+            }
+            let child_off: u64 = c.pos
+            c.pos += 1u64 // skip '<'
+            let child_name: XmlSpan = c.read_name()?
+            if bytes_eq(c.src[child_name.start..child_name.end], "description") {
+                description = .Some(parse_description_el(mut c)?)
+            } else {
+                fail .XmlUnexpectedTag { offset: child_off }
+            }
+        }
+    }
+
+    let .Some(ename) = name else { fail .XmlMissingAttribute { offset: tag_off } }
+    if !has_value {
+        fail .XmlMissingAttribute { offset: tag_off }
+    }
+    EnumEntry {
+        name: ename,
+        value,
+        value_is_hex,
+        since,
+        deprecated_since,
+        summary,
+        description,
+    }
+}
+
+priv fn parse_enum_el(mut c: XmlCursor, tag_off: u64) -> EnumSpec fails { WaylandError } {
+    let name: Option<str> = .None
+    let since: u32 = 1u32
+    let bitfield: bool = false
+    let is_empty: bool = false
+
+    loop {
+        match c.next_attr()? {
+            .Attr { name: an, value: av, offset } => {
+                let k: [u8] = c.src[an.start..an.end]
+                if bytes_eq(k, "name") {
+                    name = .Some(decode_attr_str(c.src, av)?)
+                } else if bytes_eq(k, "since") {
+                    since = parse_u32_dec_bytes(c.src[av.start..av.end], offset)?
+                } else if bytes_eq(k, "bitfield") {
+                    bitfield = parse_xml_bool(c.src[av.start..av.end], offset)?
+                }
+            }
+            .EndOpen => break,
+            .EndEmpty => {
+                is_empty = true
+                break
+            }
+        }
+    }
+
+    let description: Option<Description> = .None
+    let entries: Vec<EnumEntry> = []
+    if !is_empty {
+        loop {
+            c.skip_misc()?
+            if c.is_eof() {
+                fail .XmlUnexpectedEof { offset: tag_off }
+            }
+            if c.pos + 1u64 < c.src.len() && c.src[c.pos + 1u64] == 0x2Fu8 {
+                c.expect_end_tag("enum")?
+                break
+            }
+            let child_off: u64 = c.pos
+            c.pos += 1u64 // skip '<'
+            let child_name: XmlSpan = c.read_name()?
+            let cn: [u8] = c.src[child_name.start..child_name.end]
+            if bytes_eq(cn, "description") {
+                description = .Some(parse_description_el(mut c)?)
+            } else if bytes_eq(cn, "entry") {
+                entries.push(parse_entry_el(mut c, child_off)?)
+            } else {
+                fail .XmlUnexpectedTag { offset: child_off }
+            }
+        }
+    }
+
+    let .Some(ename) = name else { fail .XmlMissingAttribute { offset: tag_off } }
+    EnumSpec {
+        name: ename,
+        since,
+        bitfield,
+        description,
+        entries: move entries,
+    }
+}
+
+priv fn parse_interface_el(mut c: XmlCursor, tag_off: u64) -> InterfaceSpec fails { WaylandError } {
+    let name: Option<str> = .None
+    let has_version: bool = false
+    let version: u32 = 1u32
+    let is_empty: bool = false
+
+    loop {
+        match c.next_attr()? {
+            .Attr { name: an, value: av, offset } => {
+                let k: [u8] = c.src[an.start..an.end]
+                if bytes_eq(k, "name") {
+                    name = .Some(decode_attr_str(c.src, av)?)
+                } else if bytes_eq(k, "version") {
+                    version = parse_u32_dec_bytes(c.src[av.start..av.end], offset)?
+                    has_version = true
+                }
+            }
+            .EndOpen => break,
+            .EndEmpty => {
+                is_empty = true
+                break
+            }
+        }
+    }
+
+    let description: Option<Description> = .None
+    let requests: Vec<MessageSpec> = []
+    let events: Vec<MessageSpec> = []
+    let enums: Vec<EnumSpec> = []
+
+    if !is_empty {
+        loop {
+            c.skip_misc()?
+            if c.is_eof() {
+                fail .XmlUnexpectedEof { offset: tag_off }
+            }
+            if c.pos + 1u64 < c.src.len() && c.src[c.pos + 1u64] == 0x2Fu8 {
+                c.expect_end_tag("interface")?
+                break
+            }
+            let child_off: u64 = c.pos
+            c.pos += 1u64 // skip '<'
+            let child_name: XmlSpan = c.read_name()?
+            let cn: [u8] = c.src[child_name.start..child_name.end]
+            if bytes_eq(cn, "description") {
+                description = .Some(parse_description_el(mut c)?)
+            } else if bytes_eq(cn, "request") {
+                requests.push(parse_message_el(mut c, "request", child_off)?)
+            } else if bytes_eq(cn, "event") {
+                events.push(parse_message_el(mut c, "event", child_off)?)
+            } else if bytes_eq(cn, "enum") {
+                enums.push(parse_enum_el(mut c, child_off)?)
+            } else {
+                fail .XmlUnexpectedTag { offset: child_off }
+            }
+        }
+    }
+
+    let .Some(iname) = name else { fail .XmlMissingAttribute { offset: tag_off } }
+    if !has_version {
+        fail .XmlMissingAttribute { offset: tag_off }
+    }
+    InterfaceSpec {
+        name: iname,
+        version,
+        description,
+        requests: move requests,
+        events: move events,
+        enums: move enums,
+    }
+}
+
+/// Parse a Wayland XML protocol specification from raw UTF-8 bytes (`wayland.xml`, `xdg-shell.xml`, etc.).
+pub fn parse_protocol_xml(xml: [u8]) -> Protocol fails { WaylandError } {
+    std.bytes.validate_utf8(xml) catch {
+        std.Malformed { .. } => fail .XmlInvalidUtf8,
+    }
+    let c: XmlCursor = XmlCursor.new(xml)
+    c.skip_misc()?
+    if c.is_eof() {
+        fail .XmlMissingProtocolRoot
+    }
+    let root_off: u64 = c.pos
+    if c.pos + 1u64 >= c.src.len() || c.src[c.pos] != 0x3Cu8 || c.src[c.pos + 1u64] == 0x2Fu8 {
+        fail .XmlMissingProtocolRoot
+    }
+    c.pos += 1u64 // skip '<'
+    let root_name: XmlSpan = c.read_name()?
+    if !bytes_eq(c.src[root_name.start..root_name.end], "protocol") {
+        fail .XmlUnexpectedTag { offset: root_off }
+    }
+
+    let proto_name: Option<str> = .None
+    let is_empty: bool = false
+    loop {
+        match c.next_attr()? {
+            .Attr { name: an, value: av, .. } => {
+                if bytes_eq(c.src[an.start..an.end], "name") {
+                    proto_name = .Some(decode_attr_str(c.src, av)?)
+                }
+            }
+            .EndOpen => break,
+            .EndEmpty => {
+                is_empty = true
+                break
+            }
+        }
+    }
+
+    let copyright: Option<str> = .None
+    let description: Option<Description> = .None
+    let interfaces: Vec<InterfaceSpec> = []
+
+    if !is_empty {
+        loop {
+            c.skip_misc()?
+            if c.is_eof() {
+                fail .XmlUnexpectedEof { offset: root_off }
+            }
+            if c.pos + 1u64 < c.src.len() && c.src[c.pos + 1u64] == 0x2Fu8 {
+                c.expect_end_tag("protocol")?
+                break
+            }
+            let child_off: u64 = c.pos
+            c.pos += 1u64 // skip '<'
+            let child_name: XmlSpan = c.read_name()?
+            let cn: [u8] = c.src[child_name.start..child_name.end]
+            if bytes_eq(cn, "copyright") {
+                copyright = parse_copyright_el(mut c)?
+            } else if bytes_eq(cn, "description") {
+                description = .Some(parse_description_el(mut c)?)
+            } else if bytes_eq(cn, "interface") {
+                interfaces.push(parse_interface_el(mut c, child_off)?)
+            } else {
+                fail .XmlUnexpectedTag { offset: child_off }
+            }
+        }
+    }
+
+    let .Some(pname) = proto_name else { fail .XmlMissingAttribute { offset: root_off } }
+    Protocol {
+        name: pname,
+        copyright,
+        description,
+        interfaces: move interfaces,
+    }
+}
+
+/// Parse a Wayland XML protocol specification from a `str`.
+pub fn parse_protocol_str(xml: str) -> Protocol fails { WaylandError } {
+    let bs: [u8] = xml
+    parse_protocol_xml(bs)?
+}
