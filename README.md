@@ -122,6 +122,27 @@ let canonical_xml: str = wayland_wire.write_protocol_xml(proto)
 - **Pure protocol & wire layer only:** `wayland_wire` intentionally performs no Unix domain socket I/O, `SCM_RIGHTS` ancillary file descriptor passing, `mmap`/SHM allocation, or client/server object ID lifecycle dispatch. File descriptors are represented as zero-based indices into the caller's ancillary FD queue (`WireArgView.Fd(u32)`).
 - **XML 1.0 subset:** External DTD entity expansion (`<!ENTITY ...>`) is intentionally unsupported to prevent XXE/billion-laughs attacks; standard XML 1.0 entities (`&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`, `&#NNN;`, `&#xHHH;`) and `<![CDATA[...]]>` are fully supported.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `wayrs-proto-parser` 3.0.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`2363747619579392162`), ABBA interleaving, and `5×` liveness gates. Full harness and all 196 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 191-wayland-wire Benchmark Workload (Wayland XML Protocol Specification Parsing & AST Fold)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.266 ms/call | 0.583 ms/call | **Blood 2.19× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1916 KiB | 2412 KiB | -21% |
+| **Native ELF binary** (stripped release) | 197.5 KiB | 383.2 KiB | -48% |
+| **Release build time** (cold) | 1.9s | 4.3s | 2.3× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.415 ms/call | 0.774 ms/call | **Blood 1.86× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 77.8 KiB / **25.5 KiB** | 119.6 KiB / 42.6 KiB | -40% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 48.7 KiB / **20.1 KiB** | 90.4 KiB / 38.2 KiB | -47% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` (0.91s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.19× faster natively** (`0.266 ms` vs `0.583 ms`) and **Blood is 1.86× faster in WASM32** (-47% `Oz` gz), with `0 unsafe`, `caps: []`, -48% native ELF, and -21% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the **MIT License** (see [LICENSE](LICENSE)). See [NOTICE.md](NOTICE.md) for upstream references and acknowledgments.
