@@ -1,0 +1,26 @@
+# wayland-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Linux Wayland binary wire framing (WlFixed 24.8, all 8 arg types, SliceWireWriter) & XML protocol spec parser, validator and canonical emitter
+
+- Version: v0.1.0
+- Package name: wayland_wire
+- Install: `blood pkg add github:Blood-Libs/wayland-wire@v0.1.0 --name wayland_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/wayland-wire
+- Docs: https://blood-libs.github.io/wayland-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.266 ms vs Rust 0.583 ms (2.19x Rust/Blood)
+- WASM32: Blood 0.415 ms vs Rust 0.774 ms
+- Native ELF: Blood 197.5 KiB vs Rust 383.2 KiB (-48%)
+- Peak RSS: Blood 1916 KiB vs Rust 2412 KiB (-21%)
+
+## Modules (5 source files, 5660 LOC, 24 pub fn)
+- `error.blood` (249 LOC, 9 pub fn, 1 pub types)
+- `spec.blood` (840 LOC, 2 pub fn, 13 pub types)
+- `spec_xml.blood` (1027 LOC, 2 pub fn, 0 pub types)
+- `wire.blood` (1483 LOC, 8 pub fn, 21 pub types)
+- `writer.blood` (330 LOC, 3 pub fn, 0 pub types)
